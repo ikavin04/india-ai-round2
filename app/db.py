@@ -68,6 +68,15 @@ def init():
     try:
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
+        if "accepted_at" not in {r["name"] for r in c.execute("PRAGMA table_info(orders)")}:
+            c.execute("ALTER TABLE orders ADD COLUMN accepted_at REAL")
+        c.executescript("""
+        CREATE INDEX IF NOT EXISTS recent_orders ON orders(created);
+        CREATE INDEX IF NOT EXISTS kitchen_times ON orders(restaurant_id,ready_at);
+        CREATE INDEX IF NOT EXISTS order_state ON orders(status,rider_id);
+        CREATE TABLE IF NOT EXISTS reviews(rider_id TEXT,seen REAL,reason TEXT,distance_km REAL);
+        CREATE INDEX IF NOT EXISTS review_time ON reviews(seen);
+        """)
     finally:
         c.close()
 

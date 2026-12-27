@@ -6,7 +6,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse
 from fastapi.security import HTTPBearer
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from . import config, db, dispatch, support, model_router
+from . import operations, config, db, dispatch, support, model_router
 from .db import tx
 from .domain import *
 from .schemas import *
@@ -175,6 +175,7 @@ def change_status(oid:str,body:Status,a=Depends(current)):
         if target=="ACCEPTED" and not o["paid"]: fail(409,"PAYMENT_REQUIRED","Payment not confirmed")
         t=now()
         c.execute("UPDATE orders SET status=?,updated=?,ready_at=CASE WHEN ?='READY' THEN ? ELSE ready_at END WHERE id=?",(target,t,target,t,oid))
+        if target=="ACCEPTED": c.execute("UPDATE orders SET accepted_at=? WHERE id=?",(t,oid))
         if target=="READY": enqueue(c,oid,t)
         if target=="CANCELLED":
             c.execute("UPDATE offers SET state='CANCELLED' WHERE order_id=? AND state='PENDING'",(oid,))
@@ -188,7 +189,7 @@ def location(rid:str,p:Point,a=Depends(current)):
     if a["role"]!="admin" and a["id"]!=rid: fail(403,"FORBIDDEN","Not your rider")
     with tx(True) as c:
         if not c.execute("SELECT 1 FROM actors WHERE id=? AND role='rider'",(rid,)).fetchone(): fail(404,"NOT_FOUND","Rider not found")
-        t=now(); put_location(c,rid,p.lat,p.lng,t)
+        t=now(); operations.check_ping(c,rid,p,t); put_location(c,rid,p.lat,p.lng,t)
         for o in c.execute("SELECT id FROM orders WHERE rider_id=? AND status IN ('READY','PICKED_UP')",(rid,)).fetchall():
             emit(c,o["id"],"location")
     return {"id":rid,"lat":p.lat,"lng":p.lng,"online":True,"timestamp":t}
@@ -326,3 +327,18 @@ def support_logs(a=Depends(current)):
         rows=c.execute("""SELECT trace_id,language,intent,routing,calls,reason,created
             FROM support_log WHERE created>? ORDER BY created DESC LIMIT 100""",(now()-604800,))
         return {"logs":[dict(row,calls=json.loads(row["calls"])) for row in rows]}
+
+@app.get("/api/admin/operations")
+def operations_report(a=Depends(current)):
+    require(a,"admin")
+    with tx() as c:
+        return operations.report(c,now())
+
+@app.post("/api/orders/{oid}/release")
+def release_delivery(oid:str,a=Depends(current)):
+    require(a,"rider")
+    with tx(True) as c:
+        o=owned(order(c,oid),a)
+        if not operations.release(c,o,now(),"RELEASED"):
+            fail(409,"CUSTODY_LOCK","Only assigned orders before pickup can be released")
+        return snapshot(c,order(c,oid))

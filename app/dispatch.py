@@ -71,8 +71,14 @@ def tick():
             emit(c,oid,"offer_created")
 
 def run(stop:threading.Event):
+    from .operations import recover
+    next_check=0
     while not stop.is_set():
         try:
+            if now()>=next_check:
+                with tx(True) as c:
+                    recover(c,now())
+                next_check=now()+5
             tick()
         except Exception:
             log.exception("Dispatch tick failed; durable job will retry")
