@@ -41,7 +41,13 @@ def cleanup(folder):
 def main():
     p=argparse.ArgumentParser()
     p.add_argument("--transport",choices=["aiohttp","httpx"],default="aiohttp")
+    p.add_argument("--orders",type=int,default=300)
+    p.add_argument("--riders",type=int,default=100)
+    p.add_argument("--timeout",type=int,default=120)
+    p.add_argument("--poll-interval",type=float,default=1.5)
     a=p.parse_args()
+    if min(a.orders,a.riders,a.timeout,a.poll_interval)<=0 or a.riders>500:
+        p.error("Workload parameters must be positive and riders must not exceed 500")
     import httpx
     folder=Path(tempfile.mkdtemp(prefix="tomato-stress-"))
     env=dict(os.environ,DB_PATH=str(folder/"stress.db"),ENABLE_EVAL="true",
@@ -65,7 +71,8 @@ def main():
             else:
                 raise RuntimeError("Test server did not start")
         return subprocess.call([sys.executable,"scripts/simulate.py","--base",base,
-            "--orders","300","--riders","100","--timeout","120","--transport",a.transport],cwd=root,env=env)
+            "--orders",str(a.orders),"--riders",str(a.riders),"--timeout",str(a.timeout),
+            "--poll-interval",str(a.poll_interval),"--transport",a.transport],cwd=root,env=env)
     finally:
         (folder/"stop").touch()
         try:
