@@ -301,3 +301,15 @@ def delays(a=Depends(current)):
 def home():
     from pathlib import Path
     return Path(__file__).with_name("dashboard.html").read_text()
+
+@app.get("/api/riders/{rid}/route")
+def route(rid:str,a=Depends(current)):
+    from .routes import plan
+    require(a,"rider","admin")
+    if a["role"]!="admin" and a["id"]!=rid:
+        fail(403,"FORBIDDEN","Not your rider")
+    with tx() as c:
+        pos=c.execute("SELECT lat,lng FROM locations WHERE rider_id=?",(rid,)).fetchone()
+        if not pos: fail(404,"NO_LOCATION","Send a location first")
+        orders=c.execute("SELECT * FROM orders WHERE rider_id=? AND status IN ('READY','PICKED_UP') ORDER BY assigned_at",(rid,)).fetchall()
+        return plan(tuple(pos),orders)

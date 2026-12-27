@@ -28,6 +28,13 @@ def candidates(c,o,t,radius):
         if any(km(lat,lng,x["pickup_lat"],x["pickup_lng"])>1.5 or
                km(o["drop_lat"],o["drop_lng"],x["drop_lat"],x["drop_lng"])>3 for x in active):
             continue
+        if len(active)==1:
+            from .routes import plan
+            start=next((r["lat"],r["lng"]) for r in rows if r["rider_id"]==rid)
+            direct=plan(start,active)["distance_km"]
+            combined=plan(start,active+[o])["distance_km"]
+            if combined-direct>3:
+                continue
         return [(distance,rid)]
     return []
 
@@ -36,9 +43,11 @@ def tick():
         t=now()
         due=c.execute("SELECT order_id FROM jobs WHERE due<=? ORDER BY due LIMIT 24",(t,)).fetchall()
         if not due: return
-        demand=c.execute("SELECT count(*) FROM jobs").fetchone()[0]
-        supply=c.execute("SELECT count(*) FROM locations WHERE seen>?",(t-config.OFFLINE_TTL,)).fetchone()[0]
-        radius=max(config.RADIUS,config.SURGE_RADIUS) if demand>max(10,supply*2) else config.RADIUS
+        demand=c.execute("""SELECT count(*) FROM jobs j WHERE NOT EXISTS
+            (SELECT 1 FROM offers f WHERE f.order_id=j.order_id AND f.state='PENDING' AND f.expires>?)""",(t,)).fetchone()[0]
+        online=c.execute("SELECT rider_id,capacity FROM locations JOIN actors ON actors.id=locations.rider_id WHERE seen>?",(t-config.OFFLINE_TTL,))
+        supply=sum(max(0,r["capacity"]-load(c,r["rider_id"],t)) for r in online)
+        radius=max(config.RADIUS,config.SURGE_RADIUS) if demand>supply else config.RADIUS
         for job in due:
             oid=job[0]
             o=order(c,oid)
