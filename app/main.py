@@ -51,7 +51,12 @@ async def rate_limit(request,call_next):
     if path.startswith("/api/"):
         t=time.monotonic()
         authorization=request.headers.get("Authorization","")
-        ident=hashlib.sha256(authorization.encode()).hexdigest() if authorization else (request.client.host if request.client else "unknown")
+        ident=request.client.host if request.client else "unknown"
+        if authorization.startswith("Bearer "):
+            try:
+                ident=jwt.decode(authorization[7:],config.JWT_SECRET,algorithms=["HS256"],options={"require":["exp","sub"]})["sub"]
+            except jwt.PyJWTError:
+                pass
         group="auth" if path.startswith("/api/auth") else "eval" if path=="/api/eval/actors" else "api"
         limit=20 if group=="auth" else 10 if group=="eval" else 1800
         key=(ident,group)
