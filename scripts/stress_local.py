@@ -1,44 +1,76 @@
-"""Run the full HTTP benchmark on a fresh, disposable localhost database."""
+"""Isolated HTTP load test. Signal the actual server to exit before deleting SQLite."""
 import os
 import secrets
-import socket
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
-import httpx
 
 root=Path(__file__).resolve().parents[1]
 
-def main():
-    with tempfile.TemporaryDirectory() as tmp:
-        env=dict(os.environ,DB_PATH=str(Path(tmp)/"stress.db"),ENABLE_EVAL="true",
-                 WEBHOOK_SECRET=secrets.token_hex(32),JWT_SECRET=secrets.token_hex(32))
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1",0))
-            port=str(sock.getsockname()[1])
-        base="http://127.0.0.1:"+port
-        server=subprocess.Popen([sys.executable,"-m","uvicorn","app.main:app","--port",port,
-            "--no-access-log","--timeout-keep-alive","15"],cwd=root,env=env)
+def serve(folder):
+    import socket
+    import uvicorn
+    sys.path.insert(0,str(root))
+    server=uvicorn.Server(uvicorn.Config("app.main:app",access_log=False,timeout_keep_alive=15))
+    def monitor():
+        while not (folder/"stop").exists():
+            time.sleep(.1)
+        server.should_exit=True
+    threading.Thread(target=monitor,daemon=True).start()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0))
+        (folder/"port").write_text(str(sock.getsockname()[1]))
+        server.run(sockets=[sock])
+
+def cleanup(folder):
+    for delay in (.1,.2,.4,.8,1.6,2):
         try:
-            with httpx.Client(trust_env=False,timeout=1) as client:
-                for _ in range(100):
-                    if server.poll() is not None:
-                        raise RuntimeError("Test server stopped")
-                    try:
-                        if client.get(base+"/health").status_code==200:
-                            break
-                    except httpx.TransportError:
-                        pass
-                    time.sleep(.2)
-                else:
-                    raise RuntimeError("Test server did not start")
-            return subprocess.call([sys.executable,"scripts/simulate.py","--base",base,
-                "--orders","300","--riders","100","--timeout","120"],cwd=root,env=env)
-        finally:
-            server.terminate()
-            server.wait()
+            shutil.rmtree(folder)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            time.sleep(delay)
+    print("Cleanup deferred. A process still holds",folder,file=sys.stderr)
+
+def main():
+    import httpx
+    folder=Path(tempfile.mkdtemp(prefix="tomato-stress-"))
+    env=dict(os.environ,DB_PATH=str(folder/"stress.db"),ENABLE_EVAL="true",
+             WEBHOOK_SECRET=secrets.token_hex(32),JWT_SECRET=secrets.token_hex(32))
+    server=subprocess.Popen([sys.executable,__file__,"serve",str(folder)],cwd=root,env=env)
+    try:
+        with httpx.Client(trust_env=False,timeout=1) as client:
+            for _ in range(150):
+                if server.poll() is not None:
+                    raise RuntimeError("Test server stopped")
+                try:
+                    port=(folder/"port").read_text()
+                    base="http://127.0.0.1:"+port
+                    if port and client.get(base+"/health").status_code==200:
+                        break
+                except (FileNotFoundError,httpx.TransportError):
+                    pass
+                time.sleep(.2)
+            else:
+                raise RuntimeError("Test server did not start")
+        return subprocess.call([sys.executable,"scripts/simulate.py","--base",base,
+            "--orders","300","--riders","100","--timeout","120"],cwd=root,env=env)
+    finally:
+        (folder/"stop").touch()
+        try:
+            server.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            print("Server still exiting. Retained",folder,file=sys.stderr)
+        else:
+            cleanup(folder)
 
 if __name__=="__main__":
-    raise SystemExit(main())
+    if len(sys.argv)==3 and sys.argv[1]=="serve":
+        serve(Path(sys.argv[2]))
+    else:
+        raise SystemExit(main())
