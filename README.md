@@ -117,3 +117,11 @@ See ARCHITECTURE.md for design decisions and WALKTHROUGH.md for practice questio
 Set SUPPORT_MODEL_URL to a trusted OpenAI-compatible chat-completions endpoint, SUPPORT_MODEL to its model name and SUPPORT_API_KEY if required. The model receives the question and tool definitions (not order rows), chooses tool names, and the backend executes only the whitelisted functions against the authenticated order. Both critical tools always run, even if the model is unavailable. The final answer is a verified template, not unconstrained generated text. The default no-cost path requires no external AI service; the optional model path is not verified against a real provider in this package.
 
 GET /api/riders/{rid}/route returns the rider's current delivery stops and distance_km. For two orders the planner evaluates all valid pickup/drop sequences. Surge expands the search when unreserved demand exceeds available online slots. Rate limiting groups signed requests by actor and other traffic by IP. Run the tests on an isolated database.
+
+### Multilingual support demonstration
+
+POST /api/support/ask with order_id, question and optional language (auto, en, ta, tanglish). Try “ஏன் தாமதம்?” then “now?” on the same order. Context preserves language and topic for 30 minutes per actor and order. Each answer reads current facts. The dashboard shows routing and both executed tools. Admin JWTs can inspect GET /api/admin/support/logs for the latest 100 trace summaries. Records older than seven days are purged on the next support request. Questions, credentials and coordinates are excluded from these logs.
+
+Language detection and responses use local rules and templates. Configure the optional model via private environment variables only. It receives question text, so use synthetic demo questions. The model may prioritize the two allowed read tools. Any suggested arguments and free text are ignored. Both tools always run. local_guard indicates a suspicious prompt handled locally. deterministic_fallback indicates missing tool output or a provider error. deterministic means no model was configured. model_tool_selection indicates a valid model selection. Classifications describe observations, not confirmed causes of lateness.
+
+AI usage update: ChatGPT implemented localization, scoped context, guard rules, dashboard traces and simulated outage tests.
