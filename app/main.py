@@ -45,17 +45,27 @@ async def unexpected_error(request,exc):
 # In-process token/IP sliding window; high enough for the evaluation simulator.
 windows={}
 rate_lock=threading.Lock()
-@app.middleware("http")
-async def rate_limit(request,call_next):
-    began=time.perf_counter()
-    path=request.url.path
-    if path.startswith("/api/"):
+class RateLimitMiddleware:
+    """Keep the sliding window and response timing without per-request task groups."""
+    def __init__(self,app):
+        self.app=app
+
+    async def __call__(self,scope,receive,send):
+        path=scope.get("path","")
+        if scope["type"]!="http" or not path.startswith("/api/"):
+            return await self.app(scope,receive,send)
+        began=time.perf_counter()
         t=time.monotonic()
+        request=Request(scope,receive=receive)
         authorization=request.headers.get("Authorization","")
         ident=request.client.host if request.client else "unknown"
         if authorization.startswith("Bearer "):
             try:
-                ident=jwt.decode(authorization[7:],config.JWT_SECRET,algorithms=["HS256"],options={"require":["exp","sub"]})["sub"]
+                claims=jwt.decode(authorization[7:],config.JWT_SECRET,algorithms=["HS256"],
+                                  options={"require":["exp","sub","role"]})
+                ident=claims["sub"]
+                # Request-local verified claims; the endpoint still checks the live actor row.
+                scope.setdefault("state",{})["verified_auth_claims"]=claims
             except jwt.PyJWTError:
                 pass
         group="auth" if path.startswith("/api/auth") else "eval" if path=="/api/eval/actors" else "api"
@@ -67,13 +77,21 @@ async def rate_limit(request,call_next):
                     if not windows[k] or windows[k][-1]<t-60: del windows[k]
             q=windows.setdefault(key,deque())
             while q and q[0]<t-60: q.popleft()
-            if len(q)>=limit:
-                return JSONResponse({"error":{"code":"RATE_LIMITED","message":"Try again shortly"}},status_code=429,headers={"Retry-After":"60"})
-            q.append(t)
-    response=await call_next(request)
-    if path.startswith("/api/"):
-        response.headers["X-Process-Time-Ms"]=f"{(time.perf_counter()-began)*1000:.2f}"
-    return response
+            limited=len(q)>=limit
+            if not limited:
+                q.append(t)
+        async def timed_send(message):
+            if message["type"]=="http.response.start":
+                message["headers"]=[*message.get("headers",[]),
+                    (b"x-process-time-ms",f"{(time.perf_counter()-began)*1000:.2f}".encode())]
+            await send(message)
+        if limited:
+            response=JSONResponse({"error":{"code":"RATE_LIMITED","message":"Try again shortly"}},
+                                  status_code=429,headers={"Retry-After":"60"})
+            return await response(scope,receive,timed_send)
+        return await self.app(scope,receive,timed_send)
+
+app.add_middleware(RateLimitMiddleware)
 
 def owned(o,a):
     if not o: fail(404,"NOT_FOUND","Order not found")

@@ -16,9 +16,13 @@ def auth(request:Request):
         raw="Bearer "+request.query_params.get("token","")
     if not raw.startswith("Bearer "):
         fail(401,"UNAUTHENTICATED","Bearer token required")
-    try:
-        claims=jwt.decode(raw[7:],config.JWT_SECRET,algorithms=["HS256"],options={"require":["exp","sub","role"]})
-    except jwt.PyJWTError:
+    claims=getattr(request.state,"verified_auth_claims",None)
+    if claims is None:
+        try:
+            claims=jwt.decode(raw[7:],config.JWT_SECRET,algorithms=["HS256"],options={"require":["exp","sub","role"]})
+        except jwt.PyJWTError:
+            fail(401,"INVALID_TOKEN","Invalid or expired token")
+    if int(claims["exp"])<=time.time():
         fail(401,"INVALID_TOKEN","Invalid or expired token")
     with tx() as c:
         row=c.execute("SELECT * FROM actors WHERE id=?",(claims["sub"],)).fetchone()

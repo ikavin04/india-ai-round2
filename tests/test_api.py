@@ -68,6 +68,20 @@ class TestAPI(unittest.TestCase):
         self.assertEqual(response.status_code,201)
         self.assertGreaterEqual(float(response.headers["X-Process-Time-Ms"]),0)
 
+    def test_request_local_claims_still_require_valid_actor_and_role(self):
+        import jwt
+        from app import config
+        from app.security import token
+        oid=self.create().json()["id"]
+        path="/api/orders/"+oid
+        forged=jwt.encode({"sub":self.u["id"],"role":"customer","exp":int(time.time())+60},
+                          "incorrect-secret"*4,algorithm="HS256")
+        expired=jwt.encode({"sub":self.u["id"],"role":"customer","exp":int(time.time())-60},
+                          config.JWT_SECRET,algorithm="HS256")
+        for invalid in (forged,expired,token(self.u["id"],"admin"),token("missing-actor","customer")):
+            self.assertEqual(self.client.get(path,headers={"Authorization":"Bearer "+invalid}).status_code,401)
+        self.assertEqual(self.client.get(path,headers=hdr(self.u)).status_code,200)
+
     def test_contract_and_auth(self):
         self.assertEqual(self.client.get("/docs").status_code,200)
         o=self.create().json(); self.assertEqual(o["status"],"PLACED"); self.assertEqual(o["total"],100)

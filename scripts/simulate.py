@@ -59,15 +59,19 @@ async def simulate(base, n_orders, n_riders, timeout, diagnostics=None, poll_int
     gps_last = {}
     gps_counts = collections.Counter()
     gps_gaps = []
+    gps_ack_delay = []
     skipped = collections.Counter()
 
     def heartbeat_report():
         gaps=sorted(gps_gaps)
+        ack=sorted(gps_ack_delay)
         return {
             "riders_with_updates":len(gps_counts),
             "updates":sum(gps_counts.values()),
             "min_updates_per_rider":min(gps_counts.values(),default=0) if len(gps_counts)==n_riders else 0,
             "gap_samples":len(gaps),
+            "riders_with_gap_samples":sum(n>=2 for n in gps_counts.values()),
+            "schedule_to_ack_p95_ms":round(ack[int((len(ack)-1)*.95)]*1000,1) if ack else None,
             "gap_p95_seconds":round(gaps[int((len(gaps)-1)*.95)],3) if gaps else None,
             "max_gap_seconds":round(max(gaps),3) if gaps else None,
             "gaps_over_6_seconds":sum(gap>6 for gap in gaps),
@@ -141,6 +145,7 @@ async def simulate(base, n_orders, n_riders, timeout, diagnostics=None, poll_int
                     lng=76.9558+0.003*random.uniform(-1,1)
                     result=await request("gps","POST",f"/api/riders/{r['id']}/location",
                         headers=headers(r),json={"lat":lat,"lng":lng})
+                    gps_ack_delay.append(max(0,time.monotonic()-next_ping))
                     stamp=result["timestamp"]
                     if r["id"] in gps_last:
                         gps_gaps.append(stamp-gps_last[r["id"]])
