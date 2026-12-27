@@ -88,7 +88,8 @@ def tick():
             emit(c,oid,"offer_created")
 
 def run(stop:threading.Event):
-    from .operations import recover
+    from .operations import recover, prune_events
+    next_cleanup=0
     next_check=0
     while not stop.is_set():
         try:
@@ -97,6 +98,10 @@ def run(stop:threading.Event):
                     recover(c,now())
                 next_check=now()+5
             tick()
+            if now()>=next_cleanup:
+                with tx(True) as c:
+                    deleted=prune_events(c,now())
+                next_cleanup=now()+(1 if deleted==1000 else 30)
         except Exception:
             log.exception("Dispatch tick failed; durable job will retry")
         stop.wait(.1)

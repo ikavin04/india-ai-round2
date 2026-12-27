@@ -96,3 +96,11 @@ def notify(c,t):
         AND NOT EXISTS(SELECT 1 FROM events e WHERE e.order_id=o.id AND e.kind='delay_alert' AND e.created>=o.updated)
         LIMIT 50""",(t-600,t-30,t-60)).fetchall():
         emit(c,o["id"],"delay_alert")
+
+def prune_events(c,t):
+    """Limit each write transaction, even when migrating a large backlog."""
+    from .config import EVENT_RETENTION_HOURS
+    cutoff=t-3600*EVENT_RETENTION_HOURS
+    return c.execute("""DELETE FROM events WHERE seq IN
+        (SELECT seq FROM events WHERE created<? ORDER BY created LIMIT 1000)""",
+        (cutoff,)).rowcount

@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS events (
  payload TEXT NOT NULL, created REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS order_events ON events(order_id,seq);
+CREATE INDEX IF NOT EXISTS event_age ON events(created);
 """
 
 def connect():

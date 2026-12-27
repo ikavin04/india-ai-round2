@@ -14,3 +14,5 @@ OFFLINE_TTL = 60
 DB_SYNC = os.getenv("DB_SYNCHRONOUS", "NORMAL").upper()
 if DB_SYNC not in ("NORMAL", "FULL"):
     raise ValueError("DB_SYNCHRONOUS must be NORMAL or FULL")
+
+EVENT_RETENTION_HOURS=max(1,int(os.getenv("EVENT_RETENTION_HOURS","24")))

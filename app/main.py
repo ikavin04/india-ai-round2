@@ -341,22 +341,27 @@ async def webhook(request:Request,signature:str=Header("",alias="X-Signature")):
 @app.get("/api/orders/{oid}/track")
 async def track(oid:str,request:Request,a=Depends(current),last_id:str|None=Header(None,alias="Last-Event-ID")):
     require(a,"customer","admin")
+    try:
+        requested=int(last_id) if last_id else None
+        if requested is not None and not 0<=requested<2**63:
+            raise ValueError()
+    except ValueError:
+        fail(422,"INVALID_EVENT_ID","Last-Event-ID must be a nonnegative integer")
     def initial():
         with tx() as c:
             o=owned(order(c,oid),a)
-            seq=c.execute("SELECT coalesce(max(seq),0) FROM events WHERE order_id=?",(oid,)).fetchone()[0]
-            return snapshot(c,o),seq
-    initial_state,seq=await asyncio.to_thread(initial)
+            retained=requested is not None and c.execute(
+                "SELECT 1 FROM events WHERE order_id=? AND seq=?",(oid,requested)).fetchone()
+            latest=c.execute("SELECT coalesce(max(seq),0) FROM events WHERE order_id=?",(oid,)).fetchone()[0]
+            return snapshot(c,o),requested if retained else latest,bool(retained)
+    initial_state,seq,replaying=await asyncio.to_thread(initial)
     auth_exp=int(request.state.verified_auth_claims["exp"])
-    if last_id:
-        try: seq=min(seq,max(0,int(last_id)))
-        except ValueError: fail(422,"INVALID_EVENT_ID","Last-Event-ID must be an integer")
     def fetch(after):
         with tx() as c:
             return [dict(r) for r in c.execute("SELECT * FROM events WHERE order_id=? AND seq>? ORDER BY seq LIMIT 100",(oid,after))],snapshot(c,order(c,oid))
     async def stream():
         cursor=seq
-        if not last_id:
+        if not replaying:
             yield f"id: {cursor}\ndata: {json.dumps(dict(initial_state,event='snapshot'))}\n\n"
         last=initial_state
         heartbeat=time.monotonic()
