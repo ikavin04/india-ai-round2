@@ -77,6 +77,8 @@ def init():
     try:
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
+        if "speed_kmh" not in {r["name"] for r in c.execute("PRAGMA table_info(locations)")}:
+            c.execute("ALTER TABLE locations ADD COLUMN speed_kmh REAL")
         if "accepted_at" not in {r["name"] for r in c.execute("PRAGMA table_info(orders)")}:
             c.execute("ALTER TABLE orders ADD COLUMN accepted_at REAL")
         c.executescript("""

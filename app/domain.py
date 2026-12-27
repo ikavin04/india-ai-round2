@@ -16,8 +16,19 @@ def km(a,b,c,d):
     return 6371*2*math.asin(math.sqrt(min(1,x)))
 
 def put_location(c,rider,lat,lng,t):
-    c.execute("""INSERT INTO locations(rider_id,lat,lng,seen) VALUES(?,?,?,?)
-    ON CONFLICT(rider_id) DO UPDATE SET lat=excluded.lat,lng=excluded.lng,seen=excluded.seen""",(rider,lat,lng,t))
+    previous=c.execute("SELECT * FROM locations WHERE rider_id=?",(rider,)).fetchone()
+    speed=None
+    if previous and 0 < t-previous["seen"] < config.OFFLINE_TTL:
+        speed=previous["speed_kmh"]
+        seconds=t-previous["seen"]
+        if seconds>=3:
+            sample=3600*km(previous["lat"],previous["lng"],lat,lng)/seconds
+            # Ignore GPS jumps and damp individual slow samples at traffic lights.
+            if sample<=65:
+                speed=0.8*(speed or 22)+0.2*max(6,sample)
+    c.execute("""INSERT INTO locations(rider_id,lat,lng,seen,speed_kmh) VALUES(?,?,?,?,?)
+    ON CONFLICT(rider_id) DO UPDATE SET lat=excluded.lat,lng=excluded.lng,
+    seen=excluded.seen,speed_kmh=excluded.speed_kmh""",(rider,lat,lng,t,speed))
     row=c.execute("SELECT rowid FROM locations WHERE rider_id=?",(rider,)).fetchone()
     c.execute("INSERT OR REPLACE INTO geo VALUES(?,?,?,?,?)",(row[0],lat,lat,lng,lng))
 
@@ -33,13 +44,8 @@ def snapshot(c,o):
             online=now()-r["seen"]<config.OFFLINE_TTL
             location={"lat":r["lat"],"lng":r["lng"],"timestamp":r["seen"],"online":online}
             if online and o["status"] not in TERMINAL:
-                if o["status"]=="PICKED_UP":
-                    distance=km(r["lat"],r["lng"],o["drop_lat"],o["drop_lng"])
-                    pickup=0
-                else:
-                    distance=km(r["lat"],r["lng"],o["pickup_lat"],o["pickup_lng"])+km(o["pickup_lat"],o["pickup_lng"],o["drop_lat"],o["drop_lng"])
-                    pickup=120
-                eta=max(30,round(distance/22*3600+pickup))
+                from .routes import arrival
+                eta=arrival(c,r,o["id"])
     if o["status"]=="DELIVERED":
         eta=0
     return {"id":o["id"],"status":o["status"],"total":o["total"],"paid":bool(o["paid"]),
