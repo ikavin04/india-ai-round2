@@ -1,0 +1,68 @@
+import math, threading, logging
+from .db import tx
+from .domain import *
+log=logging.getLogger(__name__)
+
+def candidates(c,o,t,radius):
+    lat,lng=o["pickup_lat"],o["pickup_lng"]
+    dy=radius/110.5
+    dx=radius/max(1,111*math.cos(math.radians(lat)))
+    rows=c.execute("""SELECT l.*,a.capacity FROM geo g JOIN locations l ON l.rowid=g.id
+      JOIN actors a ON a.id=l.rider_id WHERE g.maxlat>=? AND g.minlat<=? AND
+      g.maxlng>=? AND g.minlng<=? AND l.seen>?""",
+      (lat-dy,lat+dy,lng-dx,lng+dx,t-config.OFFLINE_TTL)).fetchall()
+    result=[]
+    for r in rows:
+        distance=km(lat,lng,r["lat"],r["lng"])
+        if distance>radius or load(c,r["rider_id"],t)>=r["capacity"]:
+            continue
+        previous=c.execute("SELECT 1 FROM offers WHERE order_id=? AND rider_id=? AND created>?",(o["id"],r["rider_id"],t-90)).fetchone()
+        if previous:
+            continue
+        active=c.execute("SELECT * FROM orders WHERE rider_id=? AND status IN ('READY','PICKED_UP')",(r["rider_id"],)).fetchall()
+        pending=c.execute("""SELECT o.* FROM offers f JOIN orders o ON o.id=f.order_id
+            WHERE f.rider_id=? AND f.state='PENDING' AND f.expires>?""",(r["rider_id"],t)).fetchall()
+        active=list(active)+list(pending)
+        # Prefer route-compatible batching: nearby pickups and destinations.
+        if any(km(lat,lng,x["pickup_lat"],x["pickup_lng"])>1.5 or
+               km(o["drop_lat"],o["drop_lng"],x["drop_lat"],x["drop_lng"])>3 for x in active):
+            continue
+        result.append((distance,r["rider_id"]))
+    return sorted(result)
+
+def tick():
+    t=now()
+    with tx(True) as c:
+        due=c.execute("SELECT order_id FROM jobs WHERE due<=? ORDER BY due LIMIT 100",(t,)).fetchall()
+        demand=c.execute("SELECT count(*) FROM jobs").fetchone()[0]
+        supply=c.execute("SELECT count(*) FROM locations WHERE seen>?",(t-config.OFFLINE_TTL,)).fetchone()[0]
+        radius=max(config.RADIUS,config.SURGE_RADIUS) if demand>max(10,supply*2) else config.RADIUS
+        for job in due:
+            oid=job[0]
+            o=order(c,oid)
+            if not o or o["status"]!="READY" or o["rider_id"]:
+                c.execute("DELETE FROM jobs WHERE order_id=?",(oid,))
+                continue
+            pending=c.execute("SELECT * FROM offers WHERE order_id=? AND state='PENDING'",(oid,)).fetchone()
+            if pending and pending["expires"]>t:
+                enqueue(c,oid,pending["expires"])
+                continue
+            if pending:
+                c.execute("UPDATE offers SET state='EXPIRED' WHERE id=?",(pending["id"],))
+                emit(c,oid,"offer_expired")
+            riders=candidates(c,o,t,radius)
+            if not riders:
+                enqueue(c,oid,t+2)
+                continue
+            rider=riders[0][1]
+            c.execute("INSERT INTO offers VALUES(?,?,?,'PENDING',?,?)",(uid(),oid,rider,t,t+config.OFFER_TTL))
+            enqueue(c,oid,t+config.OFFER_TTL)
+            emit(c,oid,"offer_created")
+
+def run(stop:threading.Event):
+    while not stop.is_set():
+        try:
+            tick()
+        except Exception:
+            log.exception("Dispatch tick failed; durable job will retry")
+        stop.wait(.35)

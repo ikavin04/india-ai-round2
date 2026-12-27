@@ -1,0 +1,117 @@
+# Tomato Live
+
+A backend-first food order dispatch and real-time tracking service, designed against the Round 2 Tomato Live brief. The web landing page is an optional tracking console; the API is the product.
+
+## Run locally
+
+Python 3.12+, SQLite with R-tree enabled, and the dependencies in requirements.txt.
+
+```bash
+python -m venv .venv
+# Windows PowerShell: .venv\Scripts\Activate.ps1
+# Linux/macOS: source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+Copy `.env.example` to `.env` for Docker Compose. Configure a **random** JWT_SECRET (at least 24 characters), WEBHOOK_SECRET and ENABLE_EVAL=true for the isolated judging environment. PowerShell example (substitute the payment secret from the evaluator brief):
+
+```powershell
+$env:JWT_SECRET = python -c "import secrets; print(secrets.token_hex(32))"
+$env:WEBHOOK_SECRET = "<value from evaluator brief>"
+$env:ENABLE_EVAL = "true"
+python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+Linux/macOS:
+
+```bash
+export JWT_SECRET="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+export WEBHOOK_SECRET='<value from evaluator brief>'
+export ENABLE_EVAL=true
+python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+
+Or fill .env and run `docker compose up --build`. Open http://localhost:8000/ for live operations, /docs for Swagger and /health for health.
+
+## Deployment
+
+1. Create a **new public GitHub repository** after the brief unlock, initialize the extracted source, and commit in your real workflow. Do not fake commit history, and do not commit .env, tokens, provider secrets or DB files.
+2. Deploy the Dockerfile on a host with HTTPS, long-lived SSE support, a persistent writable filesystem and an always-on instance. A Render Blueprint is included but its provisioned service/disk may cost money; verify host pricing and uptime before choosing. A single instance with one Uvicorn worker is recommended.
+3. Set JWT_SECRET (random), WEBHOOK_SECRET (the exact test secret supplied in the evaluation brief), ENABLE_EVAL=true, DB_PATH=/data/tomato.db, and PORT if required by the platform.
+4. Ensure the mounted persistent disk is writable by container UID 1000 (or adjust the volume permissions). Verify /health and /docs on the issued live URL in incognito. Run the simulator against that URL. Keep the host running through January 31, 2027.
+5. Disable ENABLE_EVAL on any non-evaluation environment. The evaluator endpoint intentionally issues test actor JWTs without credentials, so never connect it to real customer data. Avoid publicly exposing the webhook secret; it is intentionally known to the evaluator.
+
+## Test accounts and login
+
+The exact evaluator endpoint makes isolated actors dynamically with usable tokens:
+
+```json
+{"riders":2,"restaurants":1,"customers":1,"near":{"lat":11.0168,"lng":76.9558},"rider_capacity":2}
+```
+
+POST to /api/eval/actors and copy the returned actor token into Swagger's Authorize dialog. All API calls except health/docs, register/login, eval actor setup and webhook use Bearer JWT authentication (SSE also accepts token query for EventSource, but the dashboard uses the header to avoid query log leakage).
+
+To create named demo logins, set a locally chosen DEMO_PASSWORD and run `python -m scripts.seed --name demo-admin --role admin`. Repeat for demo-customer, demo-restaurant, demo-rider with the respective roles and optionally a different password. Log in with POST /api/auth/login, body {"username":"demo-admin","password":"<your configured password>"}. No demo passwords are committed; provide disposable test login credentials in submission notes if needed. Customer/restaurant/rider may self-register in this demo; admin is seeded locally.
+
+## Required API contract
+
+| Method | Path | Permission / Input |
+| --- | --- | --- |
+| POST | /api/eval/actors | evaluator flag, exact body above |
+| POST | /api/orders | customer, Idempotency-Key, restaurant_id, total or priced items, pickup/delivery optional for seeded actors |
+| POST | /api/orders/{id}/status | actor scoped to order, {"status":"ACCEPTED"} etc. |
+| POST | /api/riders/{id}/location | rider, {"lat":11.0168,"lng":76.9558} |
+| GET | /api/riders/{id}/offers | rider; offers have offer_id, order_id, expires_at |
+| POST | /api/riders/{id}/offers/{offerId}/accept | rider who owns offer |
+| GET | /api/orders/{id} | authorized participant |
+| GET | /api/orders/{id}/track | customer/admin SSE |
+| POST | /api/payments/webhook | HMAC signed raw body |
+| POST | /api/support/ask | authorized participant, {"order_id":"...","question":"where is my order?"} |
+| GET | /api/admin/delays | admin only |
+| GET | /docs | OpenAPI |
+| GET | /health | service health and queue depth |
+
+Order creation example: `{"restaurant_id":"<restaurant UUID>","total":150,"items":[{"name":"Meal","price":150,"quantity":1}],"pickup":{"lat":11.0168,"lng":76.9558},"delivery":{"lat":11.021,"lng":76.960}}`. Idempotency key is scoped to the customer; reuse with a changed payload → 409.
+
+All order responses contain id, status, total, paid, rider_id, rider_location, eta_seconds. Payment succeeds before the restaurant accepts. Cancellation allowed before pickup; delivered/cancelled are terminal. Riders can only advance their assigned orders. Errors use {"error":{"code":"...","message":"..."}}.
+
+Webhook body: {"id":"event-uuid","type":"payment.succeeded","data":{"order_id":"order-uuid","amount":150}}. Header X-Signature: t=UNIX,v1=HEX. Sign exact timestamp + "." + raw request body with HMAC-SHA256. A 5-minute symmetric window blocks old/future signatures; repeated event IDs are 409 with no side effect. A second payment for the same order is 409.
+
+SSE emits JSON on default message events, an event field describes snapshot/status/location/payment/etc., and event IDs are durable. Reconnect using Last-Event-ID. Tracks stale rider locations and returns unknown ETA when stale. ETA is a straight-line approximation with 22 km/h speed and 2 minutes for pickup; not a traffic routing prediction.
+
+## Run quality gates
+
+```bash
+python -m unittest discover -s tests -v
+python scripts/simulate.py --base http://127.0.0.1:8000 --orders 200 --riders 100
+python scripts/simulate.py --base http://127.0.0.1:8000 --orders 300 --riders 100 --timeout 120
+```
+
+Simulator reads WEBHOOK_SECRET from the environment and requires ENABLE_EVAL=true on target. It moves riders every five seconds, sends signed payment webhooks, prepares orders and completes deliveries to free capacity. Do not run against real customer data. Simulator accelerates pickup/delivery for stress testing (not a physical-world delivery duration).
+
+## Feature status against evaluation
+
+| Requirement | Implementation / Caveat |
+| --- | --- |
+| M1 | JWT, four roles, ownership and shared error schema, OpenAPI |
+| M2 | Transactional idempotency, state transition guards |
+| M3 | SQLite R-tree bounding box with exact Haversine check; last-seen freshness |
+| M4 | Persistent jobs, background worker, expiring offers, transactional acceptance and capacity |
+| M5 | SSE with durable event data, updated location/ETA |
+| M6 | Raw-body HMAC, freshness, event id uniqueness, amount validation |
+| M7 | Deterministic support tool-call agent; uses actual order and delay data; no paid LLM; intentionally no generative natural language |
+| G1 | Integration tests including duplicate creation, parallel offer acceptance, capacity, expired offers |
+| G2 | Configurable concurrent moving rider simulator |
+| Bonus | Route-compatible assignment heuristic, demand-aware dispatch radius, in-process rate limit; not optimized road routing or global distributed throttling |
+
+## AI usage log
+
+- ChatGPT generated an initial architecture, implementation, dashboard, tests and documentation from the evaluator brief.
+- ChatGPT ran local tests and revised failures. The source is not independently authored by the participant.
+- Participant must review the code line by line, run it in their environment, verify deployment and edit/extend any parts they personally understand. Record actual tools, changes and tests honestly in the commit history and final submission. No claim of independently writing every line should be made if it is inaccurate.
+
+See ARCHITECTURE.md for design decisions and WALKTHROUGH.md for practice questions.
+
+### Optional model-driven tool selection
+
+Set SUPPORT_MODEL_URL to a trusted OpenAI-compatible chat-completions endpoint, SUPPORT_MODEL to its model name and SUPPORT_API_KEY if required. The model receives the question and tool definitions (not order rows), chooses tool names, and the backend executes only the whitelisted functions against the authenticated order. Both critical tools always run, even if the model is unavailable. The final answer is a verified template, not unconstrained generated text. The default no-cost path requires no external AI service; the optional model path is not verified against a real provider in this package.
