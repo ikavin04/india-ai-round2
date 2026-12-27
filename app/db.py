@@ -80,15 +80,27 @@ def init():
     finally:
         c.close()
 
+import threading
+from contextlib import nullcontext
+
+_local = threading.local()
+_writer = threading.Lock()
+
 @contextmanager
 def tx(write=False):
-    c = connect()
-    try:
-        c.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-        yield c
-        c.commit()
-    except BaseException:
-        c.rollback()
-        raise
-    finally:
-        c.close()
+    # Reuse SQLite's page and statement caches without sharing handles across threads.
+    if getattr(_local,"path",None) != config.DB:
+        if hasattr(_local,"db"):
+            _local.db.close()
+        _local.db = connect()
+        _local.path = config.DB
+    c = _local.db
+    # SQLite still arbitrates cross-process writes via BEGIN IMMEDIATE.
+    with _writer if write else nullcontext():
+        try:
+            c.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield c
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise

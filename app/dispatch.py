@@ -3,7 +3,7 @@ from .db import tx
 from .domain import *
 log=logging.getLogger(__name__)
 
-def candidates(c,o,t,radius):
+def candidates(c,o,t,radius,slots):
     lat,lng=o["pickup_lat"],o["pickup_lng"]
     dy=radius/110.5
     dx=radius/max(1,111*math.cos(math.radians(lat)))
@@ -14,12 +14,10 @@ def candidates(c,o,t,radius):
     excluded={x[0] for x in c.execute(
         "SELECT rider_id FROM offers WHERE order_id=? AND created>?",(o["id"],t-90))}
     nearby=sorted((km(lat,lng,r["lat"],r["lng"]),r["rider_id"],r["capacity"])
-                  for r in rows if r["rider_id"] not in excluded)
+                  for r in rows if slots.get(r["rider_id"],0)>0 and r["rider_id"] not in excluded)
     for distance,rid,capacity in nearby:
         if distance>radius:
             break
-        if load(c,rid,t)>=capacity:
-            continue
         active=c.execute("SELECT * FROM orders WHERE rider_id=? AND status IN ('READY','PICKED_UP')",(rid,)).fetchall()
         pending=c.execute("""SELECT o.* FROM offers f JOIN orders o ON o.id=f.order_id
             WHERE f.rider_id=? AND f.state='PENDING' AND f.expires>?""",(rid,t)).fetchall()
@@ -46,7 +44,8 @@ def tick():
         demand=c.execute("""SELECT count(*) FROM jobs j WHERE NOT EXISTS
             (SELECT 1 FROM offers f WHERE f.order_id=j.order_id AND f.state='PENDING' AND f.expires>?)""",(t,)).fetchone()[0]
         online=c.execute("SELECT rider_id,capacity FROM locations JOIN actors ON actors.id=locations.rider_id WHERE seen>?",(t-config.OFFLINE_TTL,))
-        supply=sum(max(0,r["capacity"]-load(c,r["rider_id"],t)) for r in online)
+        slots={r["rider_id"]:max(0,r["capacity"]-load(c,r["rider_id"],t)) for r in online}
+        supply=sum(slots.values())
         radius=max(config.RADIUS,config.SURGE_RADIUS) if demand>supply else config.RADIUS
         for job in due:
             oid=job[0]
@@ -61,13 +60,16 @@ def tick():
             if pending:
                 c.execute("UPDATE offers SET state='EXPIRED' WHERE id=?",(pending["id"],))
                 emit(c,oid,"offer_expired")
-            riders=candidates(c,o,t,radius)
+            riders=candidates(c,o,t,radius,slots) if supply else []
             if not riders:
                 enqueue(c,oid,t+2)
                 continue
             rider=riders[0][1]
-            c.execute("INSERT INTO offers VALUES(?,?,?,'PENDING',?,?)",(uid(),oid,rider,t,t+config.OFFER_TTL))
-            enqueue(c,oid,t+config.OFFER_TTL)
+            slots[rider]-=1
+            supply-=1
+            t_offer=now()
+            c.execute("INSERT INTO offers VALUES(?,?,?,'PENDING',?,?)",(uid(),oid,rider,t_offer,t_offer+config.OFFER_TTL))
+            enqueue(c,oid,t_offer+config.OFFER_TTL)
             emit(c,oid,"offer_created")
 
 def run(stop:threading.Event):
