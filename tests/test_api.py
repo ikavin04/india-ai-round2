@@ -46,6 +46,69 @@ class TestAPI(unittest.TestCase):
         return self.client.get(f"/api/riders/{r['id']}/offers",headers=hdr(r)).json()["offers"]
     def accept(self,r,f):
         return self.client.post(f"/api/riders/{r['id']}/offers/{f['offer_id']}/accept",headers=hdr(r))
+    def test_eval_disabled_and_actor_token_cannot_bypass_ip_limit(self):
+        from unittest.mock import patch
+        from app import config
+        path="/api/eval/actors"
+        body={"riders":0,"restaurants":0,"customers":0,"near":{"lat":11,"lng":77},"rider_capacity":2}
+        with patch.object(config,"ENABLE_EVAL",False):
+            self.assertEqual(self.client.post(path,json=body).status_code,404)
+        from app.main import windows
+        windows.clear()
+        for i in range(10):
+            actor=self.riders[i%2]
+            self.assertEqual(self.client.post(path,json=body,headers=hdr(actor)).status_code,200)
+        self.assertEqual(self.client.post(path,json=body,headers=hdr(self.u)).status_code,429)
+
+    def test_body_size_limits_before_parsing(self):
+        req=self.client.post("/api/orders",headers={**hdr(self.u),"Content-Type":"application/json",
+                                                   "Idempotency-Key":"oversized"},content=b"x"*262145)
+        self.assertEqual(req.status_code,413)
+        self.assertEqual(req.json()["error"]["code"],"BODY_TOO_LARGE")
+        # A streamed request may have no declared length. Enforce total bytes too.
+        req=self.client.post("/api/payments/webhook",content=iter([b"x"*40000,b"y"*30000]))
+        self.assertEqual(req.status_code,413)
+        self.assertEqual(req.json()["error"]["code"],"BODY_TOO_LARGE")
+        with tx() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM orders").fetchone()[0],0)
+            self.assertEqual(c.execute("SELECT count(*) FROM payments").fetchone()[0],0)
+
+    def test_webhook_header_ambiguity_and_invalid_amount(self):
+        oid=self.create(total=1).json()["id"]
+        raw=json.dumps({"id":"boolean-payment","type":"payment.succeeded",
+                        "data":{"order_id":oid,"amount":True}}).encode()
+        stamp=str(int(time.time()))
+        digest=hmac.new(b"local-webhook-secret",stamp.encode()+b"."+raw,hashlib.sha256).hexdigest()
+        headers={"Content-Type":"application/json","X-Signature":f"t={stamp},v1={digest}"}
+        result=self.client.post("/api/payments/webhook",content=raw,headers=headers)
+        self.assertEqual(result.status_code,422)
+        headers["X-Signature"]+=f",v1={digest}"
+        result=self.client.post("/api/payments/webhook",content=raw,headers=headers)
+        self.assertEqual(result.status_code,401)
+        self.assertEqual(self.pay(oid,amount=1).status_code,200)
+
+    def test_cross_role_and_tracking_isolation(self):
+        oid=self.create().json()["id"]
+        other=self.a["customers"][1]
+        path=f"/api/orders/{oid}/track"
+        self.assertEqual(self.client.get(path,headers=hdr(other)).status_code,403)
+        self.assertEqual(self.client.get(path,params={"token":other["token"]}).status_code,403)
+        self.assertEqual(self.client.get(path).status_code,401)
+        self.assertEqual(self.client.get(f"/api/riders/{self.riders[0]['id']}/offers",headers=hdr(self.u)).status_code,403)
+        self.assertEqual(self.client.post(f"/api/riders/{self.riders[0]['id']}/location",
+                                         headers=hdr(self.riders[1]),json={"lat":11,"lng":77}).status_code,403)
+        self.assertEqual(self.client.post("/api/auth/register",json={"username":"badadmin","password":"testpassword",
+                                                                       "role":"admin"}).status_code,403)
+        self.assertEqual(self.client.get("/api/admin/operations",headers=hdr(self.u)).status_code,403)
+
+    def test_api_security_headers(self):
+        result=self.create()
+        self.assertEqual(result.headers["Cache-Control"],"no-store")
+        self.assertEqual(result.headers["X-Content-Type-Options"],"nosniff")
+        self.assertEqual(result.headers["X-Frame-Options"],"DENY")
+        self.assertEqual(result.headers["Referrer-Policy"],"no-referrer")
+        self.assertEqual(self.client.get("/").headers["Referrer-Policy"],"no-referrer")
+
     def test_batched_write_savepoint_isolates_failure(self):
         from app.writes import execute_batch
         def write(reason, fail=False):

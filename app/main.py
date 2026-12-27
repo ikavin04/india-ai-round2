@@ -64,16 +64,17 @@ class RateLimitMiddleware:
         request=Request(scope,receive=receive)
         authorization=request.headers.get("Authorization","")
         ident=request.client.host if request.client else "unknown"
+        group="auth" if path.startswith("/api/auth") else "eval" if path=="/api/eval/actors" else "api"
         if authorization.startswith("Bearer "):
             try:
                 claims=jwt.decode(authorization[7:],config.JWT_SECRET,algorithms=["HS256"],
                                   options={"require":["exp","sub","role"]})
-                ident=claims["sub"]
+                if group=="api" and path!="/api/payments/webhook":
+                    ident=claims["sub"]
                 # Request-local verified claims; the endpoint still checks the live actor row.
                 scope.setdefault("state",{})["verified_auth_claims"]=claims
             except jwt.PyJWTError:
                 pass
-        group="auth" if path.startswith("/api/auth") else "eval" if path=="/api/eval/actors" else "api"
         limit=20 if group=="auth" else 10 if group=="eval" else 1800
         key=(ident,group)
         with rate_lock:
@@ -87,13 +88,56 @@ class RateLimitMiddleware:
                 q.append(t)
         async def timed_send(message):
             if message["type"]=="http.response.start":
-                message["headers"]=[*message.get("headers",[]),
+                original=message.get("headers",[])
+                message["headers"]=[*(h for h in original if h[0].lower()!=b"cache-control"),
+                    (b"cache-control",b"no-store"),
+                    (b"x-content-type-options",b"nosniff"),
+                    (b"x-frame-options",b"DENY"),
+                    (b"referrer-policy",b"no-referrer"),
                     (b"x-process-time-ms",f"{(time.perf_counter()-began)*1000:.2f}".encode())]
             await send(message)
         if limited:
             response=JSONResponse({"error":{"code":"RATE_LIMITED","message":"Try again shortly"}},
                                   status_code=429,headers={"Retry-After":"60"})
             return await response(scope,receive,timed_send)
+        # HTTP mutations are deliberately small JSON documents. Check declared
+        # and actual bytes before the framework buffers/parses the body. Raw
+        # webhook bytes are replayed unchanged for HMAC verification.
+        if scope.get("method") in ("POST","PUT","PATCH"):
+            max_body=65536 if path=="/api/payments/webhook" else 262144
+            async def too_large():
+                response=JSONResponse({"error":{"code":"BODY_TOO_LARGE","message":"Request body too large"}},status_code=413)
+                await response(scope,receive,timed_send)
+            declared=request.headers.get("content-length")
+            if declared is not None:
+                try:
+                    length=int(declared)
+                    if length<0: raise ValueError()
+                except ValueError:
+                    response=JSONResponse({"error":{"code":"VALIDATION_ERROR","message":"Invalid Content-Length"}},status_code=400)
+                    return await response(scope,receive,timed_send)
+                if length>max_body:
+                    return await too_large()
+            body=bytearray()
+            while True:
+                message=await receive()
+                if message["type"]=="http.disconnect":
+                    return
+                chunk=message.get("body",b"")
+                if len(body)+len(chunk)>max_body:
+                    return await too_large()
+                body.extend(chunk)
+                if not message.get("more_body",False):
+                    break
+            original_receive=receive
+            sent=False
+            async def replay():
+                nonlocal sent
+                if not sent:
+                    sent=True
+                    return {"type":"http.request","body":bytes(body),"more_body":False}
+                return await original_receive()
+            return await self.app(scope,replay,timed_send)
         return await self.app(scope,receive,timed_send)
 
 app.add_middleware(RateLimitMiddleware)
@@ -263,15 +307,21 @@ async def webhook(request:Request,signature:str=Header("",alias="X-Signature")):
     raw=await request.body()
     if len(raw)>65536: fail(413,"BODY_TOO_LARGE","Webhook body too large")
     try:
-        parts=dict(part.strip().split("=",1) for part in signature.split(","))
+        fields=[part.strip().split("=",1) for part in signature.split(",")]
+        parts=dict(fields)
+        if len(fields)!=2 or set(parts)!={"t","v1"}: raise ValueError()
         timestamp=int(parts["t"]); provided=parts["v1"]
+        if len(provided)!=64 or any(ch not in "0123456789abcdefABCDEF" for ch in provided): raise ValueError()
+        provided=provided.lower()
     except (KeyError,ValueError): fail(401,"INVALID_SIGNATURE","Malformed signature")
     if abs(now()-timestamp)>300: fail(401,"STALE_SIGNATURE","Timestamp outside five-minute window")
     expected=hmac.new(config.WEBHOOK_SECRET.encode(),str(timestamp).encode()+b"."+raw,hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected,provided): fail(401,"INVALID_SIGNATURE","Signature verification failed")
     try:
-        event=json.loads(raw); event_id=event["id"]; typ=event["type"]; data=event["data"]; oid=data["order_id"]; amount=float(data["amount"])
-        if not isinstance(event_id,str) or not event_id or len(event_id)>200 or not isinstance(oid,str) or not math.isfinite(amount): raise ValueError()
+        event=json.loads(raw); event_id=event["id"]; typ=event["type"]; data=event["data"]; oid=data["order_id"]; raw_amount=data["amount"]
+        if isinstance(raw_amount,bool): raise ValueError()
+        amount=float(raw_amount)
+        if not isinstance(event_id,str) or not event_id or len(event_id)>200 or not isinstance(oid,str) or not oid or len(oid)>100 or not math.isfinite(amount) or amount<=0: raise ValueError()
     except (ValueError,KeyError,TypeError,OverflowError): fail(422,"INVALID_EVENT","Invalid webhook payload")
     if typ!="payment.succeeded": fail(422,"INVALID_EVENT","Unsupported event type")
     def process(c):
@@ -296,6 +346,7 @@ async def track(oid:str,request:Request,a=Depends(current),last_id:str|None=Head
             seq=c.execute("SELECT coalesce(max(seq),0) FROM events WHERE order_id=?",(oid,)).fetchone()[0]
             return snapshot(c,o),seq
     initial_state,seq=await asyncio.to_thread(initial)
+    auth_exp=int(request.state.verified_auth_claims["exp"])
     if last_id:
         try: seq=min(seq,max(0,int(last_id)))
         except ValueError: fail(422,"INVALID_EVENT_ID","Last-Event-ID must be an integer")
@@ -308,7 +359,7 @@ async def track(oid:str,request:Request,a=Depends(current),last_id:str|None=Head
             yield f"id: {cursor}\ndata: {json.dumps(dict(initial_state,event='snapshot'))}\n\n"
         last=initial_state
         heartbeat=time.monotonic()
-        while not await request.is_disconnected():
+        while now()<auth_exp and not await request.is_disconnected():
             events,state=await asyncio.to_thread(fetch,cursor)
             for e in events:
                 cursor=e["seq"]
@@ -340,7 +391,9 @@ def delays(a=Depends(current)):
 @app.get("/",response_class=HTMLResponse,include_in_schema=False)
 def home():
     from pathlib import Path
-    return Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8")
+    return HTMLResponse(Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8"),
+                        headers={"X-Content-Type-Options":"nosniff","X-Frame-Options":"DENY",
+                                 "Referrer-Policy":"no-referrer","Cache-Control":"no-store"})
 
 @app.get("/api/riders/{rid}/route")
 def route(rid:str,a=Depends(current)):

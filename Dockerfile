@@ -9,4 +9,4 @@ USER appuser
 ENV DB_PATH=/data/tomato.db PYTHONUNBUFFERED=1 PORT=8000
 EXPOSE 8000
 VOLUME ["/data"]
-CMD ["sh","-c","exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]
+CMD ["sh","-c","exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --no-access-log"]

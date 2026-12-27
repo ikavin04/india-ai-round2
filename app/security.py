@@ -28,6 +28,7 @@ def auth(request:Request):
         row=c.execute("SELECT * FROM actors WHERE id=?",(claims["sub"],)).fetchone()
     if not row or row["role"]!=claims["role"]:
         fail(401,"INVALID_TOKEN","Unknown actor")
+    request.state.verified_auth_claims=claims
     return dict(row)
 
 def require(actor,*roles):

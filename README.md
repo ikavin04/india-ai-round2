@@ -161,3 +161,17 @@ The simulator scales the GPS and offer-poll connection limits with rider count (
 ### Crash recovery verification
 
 Run `python scripts/recovery_local.py` from the repository root. The script creates a temporary database and random loopback port, creates three paid orders with two capacity-one riders, kills only its own test server while one order is picked up and another has a pending offer, then restarts using the same database and secrets. It exercises the real HTTP API and checks idempotency, payment replay protection, preserved rider assignment/GPS, SSE event replay, pending offers, waiting-job dispatch and completion after restart. The final SQLite integrity and row-count checks verify the three delivered orders, accepted offers, payments and empty dispatch queue. No live/demo data is modified. This tests abrupt process termination **after acknowledged operations**, not sudden power loss or loss of the database disk; pending offers are expected to remain unexpired during the brief restart.
+
+### Security and deployment smoke test
+
+See SECURITY.md for the evaluation-only security boundary, controls, and remaining production limitations. Mutation requests are capped at 256 KiB (payments 64 KiB). The dashboard and API prefer bearer authentication in headers and avoid URL credentials.
+
+After configuring the private environment and deploying on a persistent HTTPS host, run:
+
+```powershell
+# Set WEBHOOK_SECRET in this shell (or load it from your private .env).
+python scripts/live_test.py --base https://YOUR-LIVE-SERVICE
+python scripts/simulate.py --base https://YOUR-LIVE-SERVICE --orders 300 --riders 100 --timeout 120
+```
+
+Both scripts create synthetic test data. Do not run against real users or payments. The live smoke test accepts HTTPS remote URLs and local loopback HTTP, verifies the required lifecycle, authenticated SSE and support paths, and writes its report under the ignored .venv directory. If using the optional model, verify actual routing in the response; a verified fallback also operates without a provider.

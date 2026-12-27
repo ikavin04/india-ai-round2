@@ -1,12 +1,18 @@
 """Run from repo root with the same environment as the local demo server."""
-import hashlib, hmac, json, os, secrets, time, uuid
+import argparse, hashlib, hmac, json, os, secrets, time, uuid
+from urllib.parse import urlsplit
 from pathlib import Path
 import httpx
 
 root = Path(__file__).resolve().parents[1]
 if (root / ".env").exists():
-    from dotenv import load_dotenv
-    load_dotenv(root / ".env")
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        # Export WEBHOOK_SECRET in the shell if python-dotenv is not installed.
+        pass
+    else:
+        load_dotenv(root / ".env")
 base = "http://127.0.0.1:8000"
 checks = []
 started = time.monotonic()
@@ -97,6 +103,16 @@ def run(c):
     return routes
 
 if __name__=="__main__":
+    parser=argparse.ArgumentParser(description="Exercise an isolated local or deployed evaluation API")
+    parser.add_argument("--base",default=base,help="Service base URL; use HTTPS for remote hosts")
+    args=parser.parse_args()
+    target_url=urlsplit(args.base)
+    if (target_url.scheme not in ("http","https") or not target_url.hostname
+        or target_url.username or target_url.password or target_url.query or target_url.fragment):
+        parser.error("Provide a service URL without credentials, query or fragment")
+    if target_url.scheme!="https" and target_url.hostname not in ("127.0.0.1","localhost","::1"):
+        parser.error("Use HTTPS for remote evaluation to protect actor tokens")
+    base=args.base.rstrip("/")
     report={"passed":checks,"success":False}
     try:
         with httpx.Client(base_url=base,trust_env=False,timeout=12) as client:
