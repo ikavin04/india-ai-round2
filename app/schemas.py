@@ -30,7 +30,9 @@ class CreateOrder(BaseModel):
         return data
 class Status(BaseModel):
     status:str=Field(min_length=1,max_length=30,validation_alias=AliasChoices("status","new_status"))
+from typing import Literal
 class Ask(BaseModel):
+    language:Literal["auto","en","ta","tanglish"]="auto"
     order_id:str=Field(min_length=1,max_length=100,validation_alias=AliasChoices("order_id","orderId"))
     question:str=Field(min_length=1,max_length=1000,validation_alias=AliasChoices("question","message","query"))
 class Login(BaseModel):

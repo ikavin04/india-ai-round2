@@ -4,6 +4,12 @@ from pathlib import Path
 from . import config
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS support_log (
+ trace_id TEXT PRIMARY KEY, actor TEXT, oid TEXT, language TEXT, intent TEXT,
+ routing TEXT, calls TEXT, reason TEXT, created REAL
+);
+CREATE INDEX IF NOT EXISTS support_context ON support_log(actor,oid,created DESC);
+CREATE INDEX IF NOT EXISTS support_time ON support_log(created DESC);
 CREATE TABLE IF NOT EXISTS actors (
  id TEXT PRIMARY KEY, role TEXT NOT NULL, capacity INTEGER NOT NULL DEFAULT 0,
  name TEXT, password_hash TEXT, lat REAL, lng REAL

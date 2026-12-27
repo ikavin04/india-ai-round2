@@ -292,9 +292,9 @@ def ask(body:Ask,a=Depends(current)):
     with tx() as c:
         owned(order(c,body.order_id),a)
     selected,routing=model_router.select_tools(body.question)
-    with tx() as c:
+    with tx(True) as c:
         owned(order(c,body.order_id),a)
-        return support.answer(c,body.order_id,body.question,selected,routing)
+        return support.answer(c,body.order_id,body,a["id"],selected,routing)
 
 @app.get("/api/admin/delays")
 def delays(a=Depends(current)):
@@ -318,3 +318,11 @@ def route(rid:str,a=Depends(current)):
         if not pos: fail(404,"NO_LOCATION","Send a location first")
         orders=c.execute("SELECT * FROM orders WHERE rider_id=? AND status IN ('READY','PICKED_UP') ORDER BY assigned_at",(rid,)).fetchall()
         return plan(tuple(pos),orders)
+
+@app.get("/api/admin/support/logs")
+def support_logs(a=Depends(current)):
+    require(a,"admin")
+    with tx() as c:
+        rows=c.execute("""SELECT trace_id,language,intent,routing,calls,reason,created
+            FROM support_log WHERE created>? ORDER BY created DESC LIMIT 100""",(now()-604800,))
+        return {"logs":[dict(row,calls=json.loads(row["calls"])) for row in rows]}
