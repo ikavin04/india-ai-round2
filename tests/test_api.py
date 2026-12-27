@@ -57,6 +57,17 @@ class TestAPI(unittest.TestCase):
         self.assertEqual(response.status_code,200)
         self.assertIn("தமிழ்",response.text)
         self.assertIn("charset=utf-8",response.headers["content-type"].lower())
+    def test_sqlite_wal_config_and_request_timing(self):
+        from app import config
+        with tx() as c:
+            self.assertEqual(c.execute("PRAGMA journal_mode").fetchone()[0],"wal")
+            self.assertEqual(c.execute("PRAGMA synchronous").fetchone()[0],
+                             {"NORMAL":1,"FULL":2}[config.DB_SYNC])
+        response=self.client.post("/api/orders",headers={**hdr(self.u),"Idempotency-Key":"timing"},
+                                 json={"restaurant_id":self.r["id"],"total":100})
+        self.assertEqual(response.status_code,201)
+        self.assertGreaterEqual(float(response.headers["X-Process-Time-Ms"]),0)
+
     def test_contract_and_auth(self):
         self.assertEqual(self.client.get("/docs").status_code,200)
         o=self.create().json(); self.assertEqual(o["status"],"PLACED"); self.assertEqual(o["total"],100)

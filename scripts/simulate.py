@@ -1,99 +1,234 @@
-"""Exercise the deployed contract with moving riders and real signed webhooks."""
-import argparse, asyncio, collections, hashlib, hmac, json, os, random, time, uuid
-import httpx, sys
+"""HTTP-only load test: 100 riders with independent five-second GPS heartbeats."""
+import argparse
+import asyncio
+import collections
+import hashlib
+import hmac
+import json
+import os
+import random
+import sys
+import time
+import uuid
+
+import httpx
+
 
 def headers(actor):
-    return {"Authorization":"Bearer "+actor["token"]}
+    return {"Authorization": "Bearer " + actor["token"]}
 
-async def simulate(base, n_orders, n_riders, timeout, diagnostics=None):
-    secret=os.environ["WEBHOOK_SECRET"]
-    start=time.monotonic(); random.seed(42)
-    prefix=str(uuid.uuid4())
-    complete=set(); assigned={}; active=collections.Counter(); errors=[]; first_offer=[]; ready_times={}; claimed=set()
-    orders={}
-    gate=asyncio.Semaphore(12)
+
+class Metrics:
+    def __init__(self):
+        self.samples = collections.defaultdict(list)
+
+    def record(self, group, queued, elapsed, server_ms):
+        self.samples[group].append((queued * 1000, elapsed * 1000, server_ms))
+
+    def summary(self):
+        def percentile(values, p):
+            values = sorted(values)
+            return round(values[min(len(values)-1,int((len(values)-1)*p))], 1)
+        out = {}
+        for group, values in self.samples.items():
+            out[group] = {
+                "requests": len(values),
+                "queue_p95_ms": percentile([v[0] for v in values], .95),
+                "http_p50_ms": percentile([v[1] for v in values], .5),
+                "http_p95_ms": percentile([v[1] for v in values], .95),
+            }
+            server_times = [v[2] for v in values if v[2] is not None]
+            if server_times:
+                out[group]["server_p95_ms"] = percentile(server_times, .95)
+        return out
+
+
+async def simulate(base, n_orders, n_riders, timeout, diagnostics=None, poll_interval=1.5):
+    secret = os.environ["WEBHOOK_SECRET"]
+    start = time.monotonic()
+    random.seed(42)
+    prefix = str(uuid.uuid4())
+    complete, claimed = set(), set()
+    assigned, orders, ready_times = {}, {}, {}
+    active = collections.Counter()
+    errors, first_offer = [], []
+    metrics = Metrics()
+    # Separate budgets keep empty-offer reads from blocking useful work.
+    gates = {name: asyncio.Semaphore(size) for name, size in
+             (("order", 12), ("delivery", 12), ("gps", 8), ("poll", 8), ("verify", 12))}
+    groups = collections.defaultdict(int)
     def progress():
-        return dict(created=len(orders),ready_requests=len(ready_times),assigned=len(assigned),
-                    delivered=len(complete),errors=len(errors),seconds=round(time.monotonic()-start,1))
+        return dict(created=len(orders), ready_requests=len(ready_times),
+                    assigned=len(assigned), delivered=len(complete), errors=len(errors),
+                    gps_updates=groups["gps"], offer_polls=groups["poll"],
+                    seconds=round(time.monotonic()-start, 1))
+
     if diagnostics is not None:
-        diagnostics.update(snapshot=progress,errors=errors)
+        diagnostics.update(snapshot=progress, errors=errors, timings=metrics.summary)
+
     async def monitor():
         while True:
             await asyncio.sleep(10)
-            print(json.dumps(progress()),file=sys.stderr,flush=True)
-    watcher=asyncio.create_task(monitor())
-    async with httpx.AsyncClient(base_url=base,timeout=20,trust_env=False,limits=httpx.Limits(max_connections=32,max_keepalive_connections=32,keepalive_expiry=3)) as client:
-        async def request(method,path,**kwargs):
-            async with gate:
-                r=await client.request(method,path,**kwargs)
-            if r.status_code>=400:
+            print(json.dumps(progress()), file=sys.stderr, flush=True)
+
+    async with httpx.AsyncClient(base_url=base, timeout=20, trust_env=False,
+        limits=httpx.Limits(max_connections=44,max_keepalive_connections=44,keepalive_expiry=4)) as client:
+
+        async def request(group, method, path, **kwargs):
+            queued_at = time.monotonic()
+            async with gates[group]:
+                sent_at = time.monotonic()
+                r = await client.request(method, path, **kwargs)
+                took = time.monotonic()-sent_at
+            server = r.headers.get("X-Process-Time-Ms")
+            metrics.record(group, sent_at-queued_at, took, float(server) if server else None)
+            groups[group] += 1
+            if r.status_code >= 400:
                 raise RuntimeError(f"{method} {path}: {r.status_code} {r.text[:200]}")
             return r.json()
-        actors=await request("POST","/api/eval/actors",json={"riders":n_riders,"restaurants":5,"customers":min(n_orders,100),"near":{"lat":11.0168,"lng":76.9558},"rider_capacity":2})
-        riders=actors["riders"]; restaurants=actors["restaurants"]; customers=actors["customers"]
-        async def ping(r, i):
-            lat=11.0168+0.003*random.uniform(-1,1); lng=76.9558+0.003*random.uniform(-1,1)
-            await request("POST",f"/api/riders/{r['id']}/location",headers=headers(r),json={"lat":lat,"lng":lng})
-        await asyncio.gather(*(ping(r,i) for i,r in enumerate(riders)))
-        last_ping=time.monotonic()
-        sem=asyncio.Semaphore(8)
-        async def make(i):
-            async with sem:
-                customer=customers[i%len(customers)]; restaurant=restaurants[i%len(restaurants)]
-                payload={"restaurant_id":restaurant["id"],"total":150,"pickup":{"lat":11.0168,"lng":76.9558},"delivery":{"lat":11.021,"lng":76.960}}
-                o=await request("POST","/api/orders",headers={**headers(customer),"Idempotency-Key":f"{prefix}-{i}"},json=payload)
+
+        watcher = asyncio.create_task(monitor())
+        tasks = []
+        try:
+            actors = await request("order","POST","/api/eval/actors",
+                json={"riders":n_riders,"restaurants":5,"customers":min(n_orders,100),
+                      "near":{"lat":11.0168,"lng":76.9558},"rider_capacity":2})
+            riders, restaurants, customers = (actors[k] for k in ("riders","restaurants","customers"))
+
+            async def make(i):
+                customer,restaurant=customers[i%len(customers)],restaurants[i%len(restaurants)]
+                payload={"restaurant_id":restaurant["id"],"total":150,
+                         "pickup":{"lat":11.0168,"lng":76.9558},
+                         "delivery":{"lat":11.021,"lng":76.960}}
+                o=await request("order","POST","/api/orders",headers={**headers(customer),
+                    "Idempotency-Key":f"{prefix}-{i}"},json=payload)
                 oid=o["id"]; orders[oid]=customer
-                raw=json.dumps({"id":f"{prefix}-pay-{i}","type":"payment.succeeded","data":{"order_id":oid,"amount":150}},separators=(",",":")).encode()
+                raw=json.dumps({"id":f"{prefix}-pay-{i}","type":"payment.succeeded",
+                     "data":{"order_id":oid,"amount":150}},separators=(",",":")).encode()
                 t=str(int(time.time())); sig=hmac.new(secret.encode(),t.encode()+b"."+raw,hashlib.sha256).hexdigest()
-                await request("POST","/api/payments/webhook",headers={"X-Signature":f"t={t},v1={sig}","Content-Type":"application/json"},content=raw)
-                await request("POST",f"/api/orders/{oid}/status",headers=headers(restaurant),json={"status":"ACCEPTED"})
+                await request("order","POST","/api/payments/webhook",
+                    headers={"X-Signature":f"t={t},v1={sig}","Content-Type":"application/json"},content=raw)
+                await request("order","POST",f"/api/orders/{oid}/status",
+                    headers=headers(restaurant),json={"status":"ACCEPTED"})
                 ready_times[oid]=time.monotonic()
-                await request("POST",f"/api/orders/{oid}/status",headers=headers(restaurant),json={"status":"READY"})
-        async def rider_loop(r, i):
-            last=last_ping
-            await asyncio.sleep(.35*i/len(riders))
-            while len(complete)<n_orders and time.monotonic()-start<timeout:
-                try:
-                    if time.monotonic()-last>=5:
-                        await ping(r,i); last=time.monotonic()
-                    offers=await request("GET",f"/api/riders/{r['id']}/offers",headers=headers(r))
-                    for f in offers["offers"]:
-                        oid=f["order_id"]
-                        if oid not in orders or f["offer_id"] in claimed: continue
-                        claimed.add(f["offer_id"])
-                        result=await request("POST",f"/api/riders/{r['id']}/offers/{f['offer_id']}/accept",headers=headers(r))
-                        if oid in assigned and assigned[oid]!=r["id"]: errors.append("Double assignment "+oid)
-                        assigned[oid]=result["rider_id"]; active[r["id"]]+=1
-                        if active[r["id"]]>r["capacity"]: errors.append("Capacity exceeded")
-                        first_offer.append(time.monotonic()-ready_times.get(oid,time.monotonic()))
-                        await request("POST",f"/api/orders/{oid}/status",headers=headers(r),json={"status":"PICKED_UP"})
-                        await asyncio.sleep(.15)
-                        await request("POST",f"/api/orders/{oid}/status",headers=headers(r),json={"status":"DELIVERED"})
-                        complete.add(oid); active[r["id"]]-=1
-                except Exception as e:
-                    errors.append(type(e).__name__+" "+str(e))
-                await asyncio.sleep(.5)
-        tasks=[asyncio.create_task(rider_loop(r,i)) for i,r in enumerate(riders)]
-        try: await asyncio.gather(*(make(i) for i in range(n_orders)))
-        except BaseException:
-            for task in tasks:
+                await request("order","POST",f"/api/orders/{oid}/status",
+                    headers=headers(restaurant),json={"status":"READY"})
+
+            async def producer(index):
+                for i in range(index,n_orders,12):
+                    await make(i)
+
+            async def moving_rider(r,i):
+                # Seeded actors already have a location. Spread the first real
+                # ping across the next 5 seconds, then maintain each cadence.
+                await asyncio.sleep(5*i/len(riders))
+                next_ping=time.monotonic()
+                while len(complete)<n_orders:
+                    lat=11.0168+0.003*random.uniform(-1,1)
+                    lng=76.9558+0.003*random.uniform(-1,1)
+                    await request("gps","POST",f"/api/riders/{r['id']}/location",
+                        headers=headers(r),json={"lat":lat,"lng":lng})
+                    next_ping+=5
+                    if next_ping<time.monotonic():
+                        next_ping=time.monotonic()+5
+                    await asyncio.sleep(max(0,next_ping-time.monotonic()))
+
+            async def rider_loop(r,i):
+                await asyncio.sleep(poll_interval*i/len(riders))
+                rp=f"/api/riders/{r['id']}"
+                while len(complete)<n_orders:
+                    try:
+                        offers=await request("poll","GET",rp+"/offers",headers=headers(r))
+                        for f in offers["offers"]:
+                            oid=f["order_id"]
+                            if oid not in orders or f["offer_id"] in claimed:
+                                continue
+                            claimed.add(f["offer_id"])
+                            result=await request("delivery","POST",rp+"/offers/"+f["offer_id"]+"/accept",headers=headers(r))
+                            if oid in assigned and assigned[oid]!=r["id"]:
+                                errors.append("Double assignment "+oid)
+                            assigned[oid]=result["rider_id"]
+                            if result["rider_id"]!=r["id"]:
+                                errors.append("Wrong rider returned "+oid)
+                            active[r["id"]]+=1
+                            if active[r["id"]]>r["capacity"]:
+                                errors.append("Capacity exceeded")
+                            first_offer.append(time.monotonic()-ready_times[oid])
+                            for state in ("PICKED_UP","DELIVERED"):
+                                result=await request("delivery","POST",f"/api/orders/{oid}/status",
+                                    headers=headers(r),json={"status":state})
+                                if result["status"]!=state:
+                                    errors.append("Unexpected status "+oid)
+                                if state=="PICKED_UP":
+                                    await asyncio.sleep(.15)
+                            complete.add(oid)
+                            active[r["id"]]-=1
+                    except Exception as e:
+                        errors.append(type(e).__name__+" "+str(e))
+                    await asyncio.sleep(poll_interval)
+
+            gps_tasks=[asyncio.create_task(moving_rider(r,i)) for i,r in enumerate(riders)]
+            rider_tasks=[asyncio.create_task(rider_loop(r,i)) for i,r in enumerate(riders)]
+            order_tasks=[asyncio.create_task(producer(i)) for i in range(min(12,n_orders))]
+            tasks=gps_tasks+rider_tasks+order_tasks
+            # Surface producer/heartbeat errors promptly rather than masking
+            # failed requests as a timeout.
+            async def finished():
+                while len(complete)<n_orders:
+                    for task in tasks:
+                        if task.done() and not task.cancelled():
+                            task.result()
+                    await asyncio.sleep(.1)
+            await finished()
+            completed_in=time.monotonic()-start
+            await asyncio.gather(*order_tasks)
+            for task in gps_tasks+rider_tasks:
                 task.cancel()
-            await asyncio.gather(*tasks,return_exceptions=True)
-            raise
-        await asyncio.gather(*tasks)
-        completed_in=time.monotonic()-start
-        if completed_in>timeout: errors.append("Delivery deadline exceeded")
-        results=await asyncio.gather(*(request("GET",f"/api/orders/{oid}",headers=headers(c)) for oid,c in orders.items()))
-        if any(x["status"]!="DELIVERED" for x in results): errors.append("Incomplete orders")
-        report={"delivery_seconds":round(completed_in,2),"orders":n_orders,"riders":n_riders,"delivered":len(complete),"unique_assigned":len(assigned),"elapsed_seconds":round(time.monotonic()-start,2),"mean_ready_to_accept_seconds":round(sum(first_offer)/max(1,len(first_offer)),3),"errors":errors[:30],"error_count":len(errors)}
-        watcher.cancel()
-        print(json.dumps(report,indent=2))
-        return len(complete)==n_orders and not errors
-if __name__=="__main__":
-    p=argparse.ArgumentParser();p.add_argument("--base",default="http://127.0.0.1:8000");p.add_argument("--orders",type=int,default=200);p.add_argument("--riders",type=int,default=100);p.add_argument("--timeout",type=int,default=120);a=p.parse_args()
+            await asyncio.gather(*gps_tasks,*rider_tasks,return_exceptions=True)
+            results=await asyncio.gather(*(request("verify","GET",f"/api/orders/{oid}",headers=headers(c))
+                for oid,c in orders.items()))
+            if len(results)!=n_orders or any(o["status"]!="DELIVERED" for o in results):
+                errors.append("Incomplete orders")
+            if time.monotonic()-start>timeout:
+                errors.append("Benchmark deadline exceeded")
+            report={"delivery_seconds":round(completed_in,2),"orders":n_orders,"riders":n_riders,
+                    "delivered":len(complete),"unique_assigned":len(assigned),
+                    "elapsed_seconds":round(time.monotonic()-start,2),
+                    "mean_ready_to_accept_seconds":round(sum(first_offer)/max(1,len(first_offer)),3),
+                    "gps_updates":groups["gps"],"offer_polls":groups["poll"],
+                    "errors":errors[:30],"error_count":len(errors),"timings":metrics.summary()}
+            print(json.dumps(report,indent=2))
+            return len(complete)==n_orders and len(assigned)==n_orders and not errors
+        finally:
+            watcher.cancel()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(watcher,*tasks,return_exceptions=True)
+
+
+async def main(args):
     diagnostics={}
     try:
-        raise SystemExit(0 if asyncio.run(asyncio.wait_for(simulate(a.base,a.orders,a.riders,a.timeout,diagnostics),timeout=a.timeout)) else 1)
-    except asyncio.TimeoutError:
-        print(json.dumps({"success":False,"error":"Benchmark deadline exceeded","timeout":a.timeout,"progress":diagnostics["snapshot"](),"first_errors":diagnostics["errors"][:3]}))
-        raise SystemExit(1)
+        return await asyncio.wait_for(simulate(args.base,args.orders,args.riders,args.timeout,
+                                     diagnostics,args.poll_interval),timeout=args.timeout)
+    except Exception as exc:
+        print(json.dumps({"success":False,"error":"Benchmark deadline exceeded" if isinstance(exc,TimeoutError)
+            else f"{type(exc).__name__}: {exc}","timeout":args.timeout,
+            "progress":diagnostics.get("snapshot",lambda:{})(),
+            "first_errors":diagnostics.get("errors",[])[:3],
+            "timings":diagnostics.get("timings",lambda:{})()},indent=2))
+        return False
+
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    p.add_argument("--base",default="http://127.0.0.1:8000")
+    p.add_argument("--orders",type=int,default=200)
+    p.add_argument("--riders",type=int,default=100)
+    p.add_argument("--timeout",type=int,default=120)
+    p.add_argument("--poll-interval",type=float,default=1.5)
+    args=p.parse_args()
+    if min(args.orders,args.riders,args.timeout,args.poll_interval)<=0:
+        p.error("All workload parameters must be positive")
+    raise SystemExit(0 if asyncio.run(main(args)) else 1)

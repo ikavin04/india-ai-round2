@@ -42,6 +42,7 @@ def main():
     folder=Path(tempfile.mkdtemp(prefix="tomato-stress-"))
     env=dict(os.environ,DB_PATH=str(folder/"stress.db"),ENABLE_EVAL="true",
              WEBHOOK_SECRET=secrets.token_hex(32),JWT_SECRET=secrets.token_hex(32))
+    print("SQLite WAL synchronous="+env.get("DB_SYNCHRONOUS","NORMAL").upper(),flush=True)
     server=subprocess.Popen([sys.executable,__file__,"serve",str(folder)],cwd=root,env=env)
     try:
         with httpx.Client(trust_env=False,timeout=1) as client:
