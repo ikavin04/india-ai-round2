@@ -19,8 +19,9 @@ class TestAPI(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.client.__exit__(None,None,None)
-        TMP.cleanup()
     def setUp(self):
+        from app.main import windows
+        windows.clear()
         with tx(True) as c:
             for table in ("events","jobs","payments","offers","orders","geo","locations","actors"):
                 c.execute("DELETE FROM "+table)
@@ -125,4 +126,50 @@ class TestAPI(unittest.TestCase):
         self.assertEqual(self.state(oid,"CANCELLED",self.u).status_code,409)
         self.assertEqual(self.state(oid,"DELIVERED",r).status_code,200)
         self.assertEqual(self.client.get("/api/orders/"+oid,headers=hdr(self.u)).json()["eta_seconds"],0)
-if __name__=="__main__": unittest.main()
+
+class BonusTests(unittest.TestCase):
+    setUpClass=classmethod(TestAPI.setUpClass.__func__)
+    tearDownClass=classmethod(lambda cls: cls.client.__exit__(None,None,None))
+    setUp=TestAPI.setUp
+    create=TestAPI.create
+    ready=TestAPI.ready
+    pay=TestAPI.pay
+    state=TestAPI.state
+    get_offers=TestAPI.get_offers
+    accept=TestAPI.accept
+
+    def test_batch(self):
+        r=self.riders[0]
+        with tx(True) as c:
+            c.execute("UPDATE actors SET capacity=2 WHERE id=?",(r["id"],))
+            c.execute("UPDATE locations SET seen=0 WHERE rider_id!=?",(r["id"],))
+        ids={self.ready("a"),self.ready("b")}
+        dispatch.tick()
+        offers=self.get_offers(r)
+        self.assertEqual(len(offers),2)
+        for f in offers:
+            self.assertEqual(self.accept(r,f).status_code,200)
+        path=f"/api/riders/{r['id']}/route"
+        stops=self.client.get(path,headers=hdr(r)).json()["stops"]
+        self.assertEqual(len(stops),4)
+        for oid in ids:
+            self.assertEqual([s["action"] for s in stops if s["order_id"]==oid],["pickup","drop"])
+        self.assertEqual(self.client.get(path,headers=hdr(self.riders[1])).status_code,403)
+
+    def test_surge(self):
+        r=self.riders[0]
+        self.client.post(f"/api/riders/{r['id']}/location",headers=hdr(r),json={"lat":11.055,"lng":77})
+        with tx(True) as c:
+            c.execute("UPDATE locations SET seen=0 WHERE rider_id!=?",(r["id"],))
+        self.ready("a")
+        dispatch.tick()
+        self.assertFalse(self.get_offers(r))
+        self.ready("b")
+        dispatch.tick()
+        self.assertEqual(len(self.get_offers(r)),1)
+
+    def test_limit(self):
+        for _ in range(20):
+            response=self.client.post("/api/auth/login",json={"username":"missing","password":"invalid"})
+            self.assertEqual(response.status_code,401)
+        self.assertEqual(self.client.post("/api/auth/login",json={}).status_code,429)
