@@ -11,29 +11,31 @@ def candidates(c,o,t,radius):
       JOIN actors a ON a.id=l.rider_id WHERE g.maxlat>=? AND g.minlat<=? AND
       g.maxlng>=? AND g.minlng<=? AND l.seen>?""",
       (lat-dy,lat+dy,lng-dx,lng+dx,t-config.OFFLINE_TTL)).fetchall()
-    result=[]
-    for r in rows:
-        distance=km(lat,lng,r["lat"],r["lng"])
-        if distance>radius or load(c,r["rider_id"],t)>=r["capacity"]:
+    excluded={x[0] for x in c.execute(
+        "SELECT rider_id FROM offers WHERE order_id=? AND created>?",(o["id"],t-90))}
+    nearby=sorted((km(lat,lng,r["lat"],r["lng"]),r["rider_id"],r["capacity"])
+                  for r in rows if r["rider_id"] not in excluded)
+    for distance,rid,capacity in nearby:
+        if distance>radius:
+            break
+        if load(c,rid,t)>=capacity:
             continue
-        previous=c.execute("SELECT 1 FROM offers WHERE order_id=? AND rider_id=? AND created>?",(o["id"],r["rider_id"],t-90)).fetchone()
-        if previous:
-            continue
-        active=c.execute("SELECT * FROM orders WHERE rider_id=? AND status IN ('READY','PICKED_UP')",(r["rider_id"],)).fetchall()
+        active=c.execute("SELECT * FROM orders WHERE rider_id=? AND status IN ('READY','PICKED_UP')",(rid,)).fetchall()
         pending=c.execute("""SELECT o.* FROM offers f JOIN orders o ON o.id=f.order_id
-            WHERE f.rider_id=? AND f.state='PENDING' AND f.expires>?""",(r["rider_id"],t)).fetchall()
+            WHERE f.rider_id=? AND f.state='PENDING' AND f.expires>?""",(rid,t)).fetchall()
         active=list(active)+list(pending)
         # Prefer route-compatible batching: nearby pickups and destinations.
         if any(km(lat,lng,x["pickup_lat"],x["pickup_lng"])>1.5 or
                km(o["drop_lat"],o["drop_lng"],x["drop_lat"],x["drop_lng"])>3 for x in active):
             continue
-        result.append((distance,r["rider_id"]))
-    return sorted(result)
+        return [(distance,rid)]
+    return []
 
 def tick():
-    t=now()
     with tx(True) as c:
-        due=c.execute("SELECT order_id FROM jobs WHERE due<=? ORDER BY due LIMIT 100",(t,)).fetchall()
+        t=now()
+        due=c.execute("SELECT order_id FROM jobs WHERE due<=? ORDER BY due LIMIT 24",(t,)).fetchall()
+        if not due: return
         demand=c.execute("SELECT count(*) FROM jobs").fetchone()[0]
         supply=c.execute("SELECT count(*) FROM locations WHERE seen>?",(t-config.OFFLINE_TTL,)).fetchone()[0]
         radius=max(config.RADIUS,config.SURGE_RADIUS) if demand>max(10,supply*2) else config.RADIUS
@@ -65,4 +67,4 @@ def run(stop:threading.Event):
             tick()
         except Exception:
             log.exception("Dispatch tick failed; durable job will retry")
-        stop.wait(.35)
+        stop.wait(.1)
