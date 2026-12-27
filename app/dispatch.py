@@ -76,4 +76,4 @@ def run(stop:threading.Event):
             tick()
         except Exception:
             log.exception("Dispatch tick failed; durable job will retry")
-        stop.wait(.1)
+        stop.wait(.25)
