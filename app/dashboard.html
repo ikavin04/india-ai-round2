@@ -9,8 +9,81 @@ async function health(){try{const r=await fetch('/health'),d=await r.json();$('h
 health();setInterval(health,3000);
 function inputs(){return {id:$('oid').value.trim(),token:$('token').value.trim().replace(/^Bearer /i,'')}}
 function render(d){$('orderStatus').textContent=d.status;$('eta').textContent='Estimated arrival: '+(d.eta_seconds===null?'Unavailable':Math.ceil(d.eta_seconds/60)+' min');$('coords').textContent=d.rider_location?'Rider: '+d.rider_location.lat.toFixed(5)+', '+d.rider_location.lng.toFixed(5)+(d.rider_location.online?' · Online':' · Offline'):'No rider location yet';$('details').textContent=JSON.stringify(d,null,2)}
-$('track').onclick=async()=>{if(connection)connection.abort();const i=inputs();if(!i.id||!i.token){$('notice').textContent='Enter the order ID and customer token.';return}const ctrl=new AbortController();connection=ctrl;$('stream').textContent='Connecting';$('notice').textContent='';try{const r=await fetch('/api/orders/'+encodeURIComponent(i.id)+'/track',{headers:{Authorization:'Bearer '+i.token},signal:ctrl.signal});if(!r.ok)throw Error(await r.text());$('stream').textContent='Live';const reader=r.body.getReader(),decoder=new TextDecoder();let buffer='';while(true){const {value,done}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true});let n;while((n=buffer.indexOf('\n\n'))>=0){const part=buffer.slice(0,n);buffer=buffer.slice(n+2);const line=part.split('\n').find(x=>x.startsWith('data: '));if(line)render(JSON.parse(line.slice(6)))}}if(connection===ctrl)$('stream').textContent='Disconnected'}catch(e){if(connection===ctrl){$('stream').textContent='Disconnected';if(e.name!=='AbortError')$('notice').textContent=e.message}}}
-$('stop').onclick=()=>{if(connection)connection.abort();$('stream').textContent='Idle'}
+async function trackOrder(i, session) {
+  let cursor='', delay=1000;
+  const {signal}=session;
+  while (!signal.aborted) {
+    const attempt=new AbortController();
+    const cancel=()=>attempt.abort();
+    signal.addEventListener('abort',cancel,{once:true});
+    let timer;
+    function watchdog(){
+      clearTimeout(timer);
+      timer=setTimeout(cancel,40000);
+    }
+    try {
+      watchdog();
+      const headers={Authorization:'Bearer '+i.token};
+      if(cursor) headers['Last-Event-ID']=cursor;
+      const response=await fetch('/api/orders/'+encodeURIComponent(i.id)+'/track',
+        {headers,signal:attempt.signal});
+      if(signal.aborted) return;
+      if(!response.ok){
+        if(response.status<500 && response.status!==429 && response.status!==408){
+          $('stream').textContent='Disconnected';
+          $('notice').textContent='Check order ID and token (HTTP '+response.status+').';
+          return;
+        }
+        throw Error('Temporary failure');
+      }
+      const reader=response.body.getReader(), decoder=new TextDecoder();
+      let buffer='';
+      while(!signal.aborted){
+        const {value,done}=await reader.read();
+        if(done || signal.aborted) break;
+        watchdog();
+        $('stream').textContent='Live';
+        $('notice').textContent='';
+        delay=1000;
+        buffer+=decoder.decode(value,{stream:true});
+        const frames=buffer.split(/\r?\n\r?\n/);
+        buffer=frames.pop();
+        for(const frame of frames){
+          const lines=frame.split(/\r?\n/);
+          const data=lines.find(x=>x.startsWith('data: '));
+          if(!data) continue;
+          render(JSON.parse(data.slice(6)));
+          const id=lines.find(x=>x.startsWith('id: '));
+          if(id) cursor=id.slice(4).trim();
+        }
+      }
+    } catch(error) {
+      if(signal.aborted) return;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort',cancel);
+      cancel();
+    }
+    if(signal.aborted) return;
+    $('stream').textContent='Reconnecting';
+    $('notice').textContent='Connection lost. Retrying in '+delay/1000+'s…';
+    await new Promise(resolve=>setTimeout(resolve,delay));
+    delay=Math.min(delay*2,15000);
+  }
+}
+$('stop').onclick=()=>{
+  connection?.abort();
+  $('stream').textContent='Idle';
+  $('notice').textContent='';
+};
+$('track').onclick=()=>{
+  $('stop').onclick();
+  const i=inputs();
+  if(!i.id||!i.token){$('notice').textContent='Enter the order ID and customer token.';return}
+  connection=new AbortController();
+  $('stream').textContent='Connecting';
+  trackOrder(i,connection);
+};
 $('ask').onclick=async()=>{const i=inputs();try{const r=await fetch('/api/support/ask',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+i.token},body:JSON.stringify({order_id:i.id,language:$('language').value,question:$('question').value})});const d=await r.json();$('answer').textContent=d.answer?[d.answer,'',d.routing,d.tool_calls.map(t=>t.name).join(' → '),d.trace_id].join('\n'):JSON.stringify(d,null,2)}catch(e){$('answer').textContent=e.message}}
 $('inspect').onclick=async()=>{
  const panel=$('signals');panel.replaceChildren();
