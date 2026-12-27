@@ -46,6 +46,17 @@ class TestAPI(unittest.TestCase):
         return self.client.get(f"/api/riders/{r['id']}/offers",headers=hdr(r)).json()["offers"]
     def accept(self,r,f):
         return self.client.post(f"/api/riders/{r['id']}/offers/{f['offer_id']}/accept",headers=hdr(r))
+    def test_dashboard_utf8_on_windows_default(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        read_text=Path.read_text
+        def windows_read(path, encoding=None, errors=None, **kwargs):
+            return read_text(path, encoding=encoding or "cp1252", errors=errors, **kwargs)
+        with patch.object(Path, "read_text", windows_read):
+            response=self.client.get("/")
+        self.assertEqual(response.status_code,200)
+        self.assertIn("தமிழ்",response.text)
+        self.assertIn("charset=utf-8",response.headers["content-type"].lower())
     def test_contract_and_auth(self):
         self.assertEqual(self.client.get("/docs").status_code,200)
         o=self.create().json(); self.assertEqual(o["status"],"PLACED"); self.assertEqual(o["total"],100)

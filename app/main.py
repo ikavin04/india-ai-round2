@@ -305,7 +305,7 @@ def delays(a=Depends(current)):
 @app.get("/",response_class=HTMLResponse,include_in_schema=False)
 def home():
     from pathlib import Path
-    return Path(__file__).with_name("dashboard.html").read_text()
+    return Path(__file__).with_name("dashboard.html").read_text(encoding="utf-8")
 
 @app.get("/api/riders/{rid}/route")
 def route(rid:str,a=Depends(current)):
