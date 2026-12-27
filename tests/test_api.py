@@ -51,6 +51,59 @@ class TestAPI(unittest.TestCase):
         return self.client.get(f"/api/riders/{r['id']}/offers",headers=hdr(r)).json()["offers"]
     def accept(self,r,f):
         return self.client.post(f"/api/riders/{r['id']}/offers/{f['offer_id']}/accept",headers=hdr(r))
+    def test_openapi_tracking_and_signature(self):
+        doc=self.client.get("/openapi.json").json()["paths"]
+        track=doc["/api/orders/{oid}/track"]["get"]
+        self.assertEqual(list(track["responses"]["200"]["content"]),["text/event-stream"])
+        webhook=doc["/api/payments/webhook"]["post"]
+        self.assertTrue(webhook["requestBody"]["required"])
+        self.assertTrue(next(p for p in webhook["parameters"] if p["name"]=="X-Signature")["required"])
+
+    def test_health_stale_worker(self):
+        from unittest.mock import patch
+        monitor=dispatch.Monitor()
+        monitor.last_success=time.monotonic()-20
+        with patch.object(app.state,"monitor",monitor):
+            self.assertEqual(self.client.get("/health").status_code,503)
+        self.assertFalse(monitor.report(False)["healthy"])
+
+    def test_retention_and_restore(self):
+        from app.operations import prune_events
+        from app.config import DB
+        from scripts.backup import backup
+        import sqlite3
+        from contextlib import closing
+        oid=self.create().json()["id"]
+        with tx(True) as c:
+            c.execute("UPDATE events SET created=0")
+            self.assertEqual(prune_events(c,time.time()),1)
+        with tempfile.TemporaryDirectory() as folder:
+            copy=folder+"/backup.db"
+            restored=folder+"/restore.db"
+            self.assertEqual(backup(DB,copy),1)
+            self.assertEqual(backup(copy,restored),1)
+            with self.assertRaises(FileExistsError):
+                backup(DB,copy)
+            with closing(sqlite3.connect(restored)) as conn:
+                self.assertEqual(conn.execute("SELECT id FROM orders").fetchone()[0],oid)
+
+    def test_speed_and_second_drop(self):
+        from app.domain import put_location, snapshot, order
+        ids=[self.create(str(i)).json()["id"] for i in range(2)]
+        rid=self.riders[0]["id"]
+        with tx(True) as c:
+            c.execute("UPDATE orders SET rider_id=?,status='PICKED_UP',drop_lat=11.01",(rid,))
+            c.execute("UPDATE orders SET drop_lat=11.02 WHERE id=?",(ids[1],))
+            t=time.time()
+            c.execute("UPDATE locations SET seen=? WHERE rider_id=?",(t-5,rid))
+            put_location(c,rid,11.0001,77,t)
+            speed=c.execute("SELECT speed_kmh FROM locations WHERE rider_id=?",(rid,)).fetchone()[0]
+            self.assertTrue(6<speed<22)
+            first,last=[snapshot(c,order(c,i))["eta_seconds"] for i in ids]
+            self.assertGreater(last,first+45)
+            put_location(c,rid,11,77,t+65)
+            self.assertIsNone(c.execute("SELECT speed_kmh FROM locations WHERE rider_id=?",(rid,)).fetchone()[0])
+
     def test_connection_pool_exclusive_lease_and_shutdown(self):
         import sqlite3
         import threading
