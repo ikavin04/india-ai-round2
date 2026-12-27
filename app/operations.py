@@ -17,6 +17,7 @@ def release(c,o,t,reason):
     return True
 
 def recover(c,t):
+    notify(c,t)
     stale=c.execute("""SELECT o.* FROM orders o LEFT JOIN locations l ON l.rider_id=o.rider_id
         WHERE o.status='READY' AND o.rider_id IS NOT NULL AND
         (l.seen IS NULL OR l.seen<=?) LIMIT 50""",(t-OFFLINE_TTL,)).fetchall()
@@ -86,3 +87,12 @@ def report(c,t):
             flag("LONG_TRIP","Confirm delivery progress")
     return dict(alerts=alerts,kitchens=kitchens,zones=forecast(c,t),
         reviews=[dict(r) for r in c.execute("SELECT * FROM reviews ORDER BY seen DESC LIMIT 50")])
+
+def notify(c,t):
+    for o in c.execute("""SELECT o.id,o.status FROM orders o LEFT JOIN locations l ON l.rider_id=o.rider_id
+        WHERE ((o.status='ACCEPTED' AND o.updated<?) OR
+        (o.status='READY' AND o.rider_id IS NULL AND o.ready_at<?) OR
+        (o.status='PICKED_UP' AND l.seen<=?))
+        AND NOT EXISTS(SELECT 1 FROM events e WHERE e.order_id=o.id AND e.kind='delay_alert' AND e.created>=o.updated)
+        LIMIT 50""",(t-600,t-30,t-60)).fetchall():
+        emit(c,o["id"],"delay_alert")

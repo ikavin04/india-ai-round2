@@ -212,3 +212,42 @@ class BonusTests(unittest.TestCase):
         with tx() as c:
             row=c.execute("SELECT * FROM support_log WHERE trace_id=?",(result["trace_id"],)).fetchone()
             self.assertNotIn("Where is",str(dict(row)))
+
+    def test_recovery_and_custody(self):
+        from app.operations import recover,report
+        oid=self.ready()
+        dispatch.tick()
+        r=next(r for r in self.riders if self.get_offers(r))
+        self.accept(r,self.get_offers(r)[0]).raise_for_status()
+        def offline(rider):
+            with tx(True) as c:
+                c.execute("UPDATE locations SET seen=0 WHERE rider_id=?",(rider["id"],))
+                recover(c,time.time())
+        offline(r)
+        dispatch.tick()
+        other=next(x for x in self.riders if x!=r)
+        self.accept(other,self.get_offers(other)[0]).raise_for_status()
+        self.assertEqual(self.state(oid,"PICKED_UP",r).status_code,403)
+        self.state(oid,"PICKED_UP",other).raise_for_status()
+        offline(other)
+        self.assertEqual(self.client.post(f"/api/orders/{oid}/release",headers=hdr(other)).status_code,409)
+        with tx() as c:
+            self.assertEqual(report(c,time.time())["alerts"][0]["reason"],"OFFLINE_AFTER_PICKUP")
+            self.assertEqual(c.execute("SELECT rider_id FROM orders").fetchone()[0],other["id"])
+
+    def test_ops_signals(self):
+        from app.operations import report,notify
+        oid=self.ready()
+        rider=self.riders[0]
+        self.assertEqual(self.client.get("/api/admin/operations",headers=hdr(self.u)).status_code,403)
+        with tx(True) as c:
+            c.execute("UPDATE locations SET seen=seen-5")
+            c.execute("UPDATE orders SET ready_at=ready_at-35")
+            notify(c,time.time())
+            notify(c,time.time())
+            self.assertEqual(c.execute("SELECT count(*) FROM events WHERE kind='delay_alert'").fetchone()[0],1)
+        self.client.post(f"/api/riders/{rider['id']}/location",headers=hdr(rider),json={"lat":11.1,"lng":77}).raise_for_status()
+        with tx() as c:
+            result=report(c,time.time())
+            self.assertEqual(result["reviews"][0]["reason"],"GPS_JUMP")
+            self.assertEqual(result["zones"][0]["expected_next_15m"],1)
