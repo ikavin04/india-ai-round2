@@ -47,6 +47,7 @@ windows={}
 rate_lock=threading.Lock()
 @app.middleware("http")
 async def rate_limit(request,call_next):
+    began=time.perf_counter()
     path=request.url.path
     if path.startswith("/api/"):
         t=time.monotonic()
@@ -69,7 +70,10 @@ async def rate_limit(request,call_next):
             if len(q)>=limit:
                 return JSONResponse({"error":{"code":"RATE_LIMITED","message":"Try again shortly"}},status_code=429,headers={"Retry-After":"60"})
             q.append(t)
-    return await call_next(request)
+    response=await call_next(request)
+    if path.startswith("/api/"):
+        response.headers["X-Process-Time-Ms"]=f"{(time.perf_counter()-began)*1000:.2f}"
+    return response
 
 def owned(o,a):
     if not o: fail(404,"NOT_FOUND","Order not found")

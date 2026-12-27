@@ -37,14 +37,29 @@ def candidates(c,o,t,radius,slots):
     return []
 
 def tick():
+    # Idle polling should never contend with GPS or order writers.
+    with tx() as c:
+        if not c.execute("SELECT 1 FROM jobs WHERE due<=? LIMIT 1",(now(),)).fetchone():
+            return
     with tx(True) as c:
         t=now()
         due=c.execute("SELECT order_id FROM jobs WHERE due<=? ORDER BY due LIMIT 24",(t,)).fetchall()
         if not due: return
         demand=c.execute("""SELECT count(*) FROM jobs j WHERE NOT EXISTS
             (SELECT 1 FROM offers f WHERE f.order_id=j.order_id AND f.state='PENDING' AND f.expires>?)""",(t,)).fetchone()[0]
-        online=c.execute("SELECT rider_id,capacity FROM locations JOIN actors ON actors.id=locations.rider_id WHERE seen>?",(t-config.OFFLINE_TTL,))
-        slots={r["rider_id"]:max(0,r["capacity"]-load(c,r["rider_id"],t)) for r in online}
+        online=c.execute("""WITH current_load AS (
+            SELECT rider_id,COUNT(*) n FROM orders
+            WHERE rider_id IS NOT NULL AND status IN ('READY','PICKED_UP') GROUP BY rider_id
+        ), reserved AS (
+            SELECT rider_id,COUNT(*) n FROM offers
+            WHERE state='PENDING' AND expires>? GROUP BY rider_id
+        )
+        SELECT l.rider_id,MAX(0,a.capacity-COALESCE(cl.n,0)-COALESCE(r.n,0)) free
+        FROM locations l JOIN actors a ON a.id=l.rider_id
+        LEFT JOIN current_load cl ON cl.rider_id=l.rider_id
+        LEFT JOIN reserved r ON r.rider_id=l.rider_id
+        WHERE l.seen>?""",(t,t-config.OFFLINE_TTL))
+        slots={r["rider_id"]:r["free"] for r in online}
         supply=sum(slots.values())
         radius=max(config.RADIUS,config.SURGE_RADIUS) if demand>supply else config.RADIUS
         for job in due:

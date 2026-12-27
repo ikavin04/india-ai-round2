@@ -8,3 +8,9 @@ RADIUS = float(os.getenv("DISPATCH_RADIUS_KM", "5"))
 SURGE_RADIUS = float(os.getenv("SURGE_RADIUS_KM", "8"))
 OFFER_TTL = 30
 OFFLINE_TTL = 60
+
+# NORMAL WAL avoids one disk flush per transaction. FULL is available where
+# acknowledged writes must survive sudden power loss.
+DB_SYNC = os.getenv("DB_SYNCHRONOUS", "NORMAL").upper()
+if DB_SYNC not in ("NORMAL", "FULL"):
+    raise ValueError("DB_SYNCHRONOUS must be NORMAL or FULL")
