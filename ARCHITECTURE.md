@@ -21,7 +21,7 @@ flowchart LR
  TOOLS --> SQL
 ```
 
-Single deployable, separate HTTP handlers / persistent work queue / worker thread / location index / tracking gateway / support tools. An order becoming READY only inserts its queue job inside the status transaction: dispatch never runs inside the HTTP request. Worker checks due jobs every 350ms; if it stops, the jobs remain in the database.
+Single deployable, separate HTTP handlers / persistent work queue / worker thread / location index / tracking gateway / support tools. An order becoming READY only inserts its queue job inside the status transaction: dispatch never runs inside the HTTP request. Worker checks due jobs every 100ms; if it stops, the jobs remain in the database.
 
 ## Data model
 
@@ -67,9 +67,14 @@ A deterministic intent-neutral tool router calls get_order_status and classify_d
 ## Bonuses and limitations
 
 - Batching: restricts a rider with active orders to nearby pickups (1.5km) and destinations (3km); nearest compatible rider selected. This is a heuristic, not road-route optimization or guaranteed minimum detour.
-- Surge: extends 5km search radius to 8km when queued demand exceeds two times active supply (minimum 10 queued); no fare surge.
-- Rate limit: per-token/IP sliding window, 1800 general calls/min, 20 auth calls/min, 10 actor seed calls/min per process.
+- Surge: extends 5km search radius to 8km when unreserved jobs exceed free online slots; no fare surge.
+- Rate limit: per-actor/IP sliding window, 1800 general calls/min, 20 auth calls/min, 10 actor seed calls/min per process.
 - Single instance SQLite design avoids split-brain, but writer throughput and disk persistence bound scaling. At sustained production 50k orders/day, test peak demand and migrate to PostgreSQL row locks/constraints, Redis GEO or PostGIS, a durable shared queue and Redis rate limits. Do not deploy separate SQLite copies behind a load balancer.
 - No true road routing, traffic, refunds, server-side catalog, distributed rate limiting or LLM provider. Evaluation mode is isolated and intentionally exposes actor creation for tests.
 
 An optional OpenAI-compatible tool-selection adapter in app/model_router.py is enabled solely by operator configuration. The model selects allowed tool names; it never controls authorization, order IDs, or final factual claims. The backend runs both tools and uses its own template. Failure falls back to deterministic routing. It is not necessary for the default local tests.
+
+## Revised dispatch and storage
+
+Each transaction examines up to 24 due jobs. Distance ranking precedes capacity and route queries so the first feasible rider ends the search. Supply is recomputed across online riders once per nonempty tick. This still scales linearly with online supply. An accepted or pending second job must add at most 3 km to the original route. GET /api/riders/{rid}/route returns accepted stops ordered by minimum straight-line distance for two jobs with pickup before delivery. Above two orders it uses assignment order. ETA still uses individual order distances.
+

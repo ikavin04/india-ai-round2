@@ -1,10 +1,1 @@
-{
-  "orders": 300,
-  "riders": 100,
-  "delivered": 300,
-  "unique_assigned": 300,
-  "elapsed_seconds": 34.56,
-  "mean_ready_to_accept_seconds": 3.688,
-  "errors": [],
-  "error_count": 0
-}
+{"orders":300,"riders":100,"delivered":300,"unique_assigned":300,"elapsed_seconds":43.36,"mean_ready_to_accept_seconds":3.799,"errors":[],"error_count":0}

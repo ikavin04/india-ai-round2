@@ -115,3 +115,5 @@ See ARCHITECTURE.md for design decisions and WALKTHROUGH.md for practice questio
 ### Optional model-driven tool selection
 
 Set SUPPORT_MODEL_URL to a trusted OpenAI-compatible chat-completions endpoint, SUPPORT_MODEL to its model name and SUPPORT_API_KEY if required. The model receives the question and tool definitions (not order rows), chooses tool names, and the backend executes only the whitelisted functions against the authenticated order. Both critical tools always run, even if the model is unavailable. The final answer is a verified template, not unconstrained generated text. The default no-cost path requires no external AI service; the optional model path is not verified against a real provider in this package.
+
+GET /api/riders/{rid}/route returns the rider's current delivery stops and distance_km. For two orders the planner evaluates all valid pickup/drop sequences. Surge expands the search when unreserved demand exceeds available online slots. Rate limiting groups signed requests by actor and other traffic by IP. Run the tests on an isolated database.
