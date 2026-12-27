@@ -12,7 +12,15 @@ The pasted problem statement lists closing time December 27, 2026 11:59 PM IST, 
 - Review code and demonstrate it yourself. Disclose the actual AI usage.
 - Submit only when the live link and public repository are verified.
 
-## Three-line project description (edit after live verification)
+## Verified evaluation links
+
+- Repository: https://github.com/ikavin04/india-ai-round2 (public, created December 27, 2026).
+- Live app: https://3-25-76-34.sslip.io
+- API docs: https://3-25-76-34.sslip.io/docs
+- Final live regression: 18/18 checks passed. Earlier AWS simulator: 300/300 orders, 100 riders, 39.21 seconds, zero reported errors.
+- Review the actual AI usage and code before accepting the submission declaration.
+
+## Three-line project description
 
 Tomato Live is a FastAPI backend with JWT-scoped orders, signed and idempotent payments, a durable async dispatch queue and indexed rider locations.
 Atomic assignment enforces capacity and offer expiry, while SSE provides live tracking and approximate ETA; support answers are grounded in authorized order and delay tools.

@@ -25,4 +25,18 @@ This is a competition backend for synthetic evaluation traffic, not a hardened p
 
 ## Known limitations
 
-The evaluator actor endpoint is intentionally unauthenticated when enabled and creates synthetic tokens. The evaluator's shared webhook secret is a known test value, not a real payment credential. Rate limits are in memory, reset on restart and do not replace edge throttling or distributed abuse protection. Services behind a reverse proxy need trusted proxy/IP configuration. JWTs are valid for seven days; no centralized revocation or refresh-token system is implemented. Real prices, real payments, refunds, identity verification, GPS anti-spoofing, audit retention and disk-loss recovery need additional production controls. The source/history pattern scan cannot prove that no credential of an unknown format was ever exposed. Independent dependency/advisory scanning and public-host verification remain outstanding.
+The evaluator actor endpoint is intentionally unauthenticated when enabled and creates synthetic tokens. The evaluator's shared webhook secret is a known test value, not a real payment credential. Rate limits are in memory, reset on restart and do not replace edge throttling or distributed abuse protection. Services behind a reverse proxy need trusted proxy/IP configuration. JWTs are valid for seven days; no centralized revocation or refresh-token system is implemented. Real prices, real payments, refunds, identity verification, GPS anti-spoofing, audit retention and disk-loss recovery need additional production controls. The source/history pattern scan cannot prove that no credential of an unknown format was ever exposed. Independent dependency/advisory scanning and a penetration test remain outside the completed review. Public-host API and browser verification passed on December 27, 2026; details are in TEST_RESULTS.md.
+
+## Public repository history check
+
+On December 27, 2026, the reachable public history was scanned across 37 commits and 141 distinct file versions. No suspicious credential path/pattern matches remained. The scan explicitly recognizes the documented template placeholders and local test fixtures; the evaluator-provided mock webhook value is not a real payment credential.
+
+Repeat the check from a complete Git clone:
+
+```bash
+python scripts/check_secrets.py HEAD
+# Check all local refs including other branches/tags:
+python scripts/check_secrets.py -- --all
+```
+
+The script checks every reachable file version and historical pathname, commit messages, common provider token formats, JWTs, private keys, credential URIs and literal secret assignments. It returns nonzero when a finding needs review and never prints the matched value. CI checks the complete history of the checked-out revision. Git ignore rules protect common local credential and database filenames against accidental staging; they do not protect files already tracked or a forced add. If a real credential was ever shared, revoke and rotate it even if a pattern check finds nothing. Keep the private deployment environment separate from this public repository.

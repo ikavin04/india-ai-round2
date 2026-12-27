@@ -1,4 +1,6 @@
-# Local verification
+# Local and deployed verification
+
+The early entries below are historical development results. The final December 27 deployment evidence appears at the end. Statements about missing deployment verification in earlier entries refer only to those earlier runs.
 
 These are local results in the provided Python environment, not third-party scores or production-host measurements.
 
@@ -42,3 +44,19 @@ Connection-pool remediation (Linux): 26 integration tests passed with ResourceWa
 - 300 orders / 100 riders, 300 verified and uniquely assigned in 8.60 seconds, zero simulator errors. GPS gap p95 5.033 seconds.
 - 1,000 orders / 300 riders, 1,000 verified and uniquely assigned in 39.25 seconds, zero simulator errors. GPS gap p95 5.278 seconds.
 - Run `python scripts/stress_local.py --history 50000` to preload 50,000 synthetic terminal order rows before timing. 300 additional orders / 100 riders completed in 8.67 seconds with zero simulator errors. This measures the impact of historical order rows only. It does not simulate a full day of payments, events, GPS activity or traffic.
+
+## AWS public HTTPS verification — December 27, 2026
+
+Application release: `038f5bd`. The live URL is https://3-25-76-34.sslip.io.
+
+- The participant's earlier AWS benchmark completed 300/300 orders with 100 riders in 39.21 seconds, zero reported errors, mean READY-to-accept 2.787 seconds and no skipped GPS slots. This measurement predates the reliability release.
+- Final post-deployment HTTP regression: 18/18 passed, including signed/replayed payments, order idempotency and isolation, asynchronous dispatch, three live location events with decreasing ETA, multilingual support, terminal-state protection and delivery completion.
+- Gemini selection: English and Tamil returned `model_tool_selection`. Tanglish first returned the verified fallback; a subsequent live retry returned `model_tool_selection`. Both authorized read tools ran. Earlier live tests also exercised the local injection guard, context-aware Tamil follow-ups and invalid-provider fallback.
+- Live bonus checks on the prior AWS version: one rider accepted two compatible orders with four legal stops, a distant rider received an offer under increased demand, and the 21st auth request received HTTP 429. Updated pickup-zone surge logic passed the isolated integration suite.
+- Controlled reconnection check on the reliability release: Chromium loaded the exact deployed dashboard through a local relay to the live API. After interruption, it reconnected using the last event ID and displayed a real cancellation that occurred while offline. Manual disconnect also passed.
+- A fresh Chromium browser context with no cookies loaded the public dashboard over HTTPS and displayed Healthy. The public OpenAPI schema describes SSE and the payment body correctly. Worker health returned zero consecutive errors. The EC2 rollout verified a pre-deployment backup containing 309 orders.
+- Crash recovery and the larger load tests above were isolated tests, not a deliberate live AWS crash or a full-day traffic test.
+
+## Repository credential checks
+
+A complete reachable-history scan of the public branch on December 27 covered 37 commits and 141 distinct file versions, with zero suspicious path/pattern matches after explicitly recognizing the shipped template placeholders and synthetic test fixtures. The reproducible scanner and resulting CI gate are documented in SECURITY.md. No real API keys were included in the verification output. This records the findings of the implemented checks; it cannot establish the absence of arbitrary secret formats or inspect the participant's separate local workspace.

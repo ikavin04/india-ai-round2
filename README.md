@@ -2,6 +2,10 @@
 
 A backend-first food order dispatch and real-time tracking service, designed against the Round 2 Tomato Live brief. The web landing page is an optional tracking console; the API is the product.
 
+**Evaluation deployment:** [Tomato Live](https://3-25-76-34.sslip.io) · [OpenAPI docs](https://3-25-76-34.sslip.io/docs) · [Health](https://3-25-76-34.sslip.io/health)
+
+Verified on December 27, 2026: the deployed backend passed 18/18 HTTP regression checks, including live tracking and grounded multilingual support. The deployed Gemini provider produced valid tool selections in English, Tamil and Tanglish (Tanglish succeeded on retry after a verified fallback). See [TEST_RESULTS.md](TEST_RESULTS.md) for the distinction between live and isolated results.
+
 ## Run locally
 
 Python 3.12+, SQLite with R-tree enabled, and the dependencies in requirements.txt.
@@ -83,6 +87,7 @@ SSE emits JSON on default message events, an event field describes snapshot/stat
 
 ```bash
 python -m unittest discover -s tests -v
+python scripts/check_secrets.py HEAD
 python scripts/simulate.py --base http://127.0.0.1:8000 --orders 200 --riders 100
 python scripts/simulate.py --base http://127.0.0.1:8000 --orders 300 --riders 100 --timeout 120
 ```
@@ -97,9 +102,9 @@ Simulator reads WEBHOOK_SECRET from the environment and requires ENABLE_EVAL=tru
 | M2 | Transactional idempotency, state transition guards |
 | M3 | SQLite R-tree bounding box with exact Haversine check; last-seen freshness |
 | M4 | Persistent jobs, background worker, expiring offers, transactional acceptance and capacity |
-| M5 | SSE with durable event data, updated location/ETA |
+| M5 | SSE with durable event replay, automatic dashboard reconnection, batch-aware ETA and bounded event retention |
 | M6 | Raw-body HMAC, freshness, event id uniqueness, amount validation |
-| M7 | Deterministic support tool-call agent; uses actual order and delay data; no paid LLM; intentionally no generative natural language |
+| M7 | Gemini-driven selection of whitelisted read tools (verified live), grounded English/Tamil/Tanglish templates, contextual follow-ups, local guard and deterministic fallback |
 | G1 | Integration tests including duplicate creation, parallel offer acceptance, capacity, expired offers |
 | G2 | Configurable concurrent moving rider simulator |
 | Bonus | Route-compatible assignment heuristic, demand-aware dispatch radius, in-process rate limit; not optimized road routing or global distributed throttling |
@@ -114,9 +119,9 @@ See ARCHITECTURE.md for design decisions and WALKTHROUGH.md for practice questio
 
 ### Optional model-driven tool selection
 
-Set SUPPORT_MODEL_URL to a trusted OpenAI-compatible chat-completions endpoint, SUPPORT_MODEL to its model name and SUPPORT_API_KEY if required. The model receives the question and tool definitions (not order rows), chooses tool names, and the backend executes only the whitelisted functions against the authenticated order. Both critical tools always run, even if the model is unavailable. The final answer is a verified template, not unconstrained generated text. The default no-cost path requires no external AI service; the optional model path is not verified against a real provider in this package.
+Set SUPPORT_MODEL_URL to a trusted OpenAI-compatible chat-completions endpoint, SUPPORT_MODEL to its model name and SUPPORT_API_KEY if required. The model receives the question and tool definitions (not order rows), chooses tool names, and the backend executes only the whitelisted functions against the authenticated order. Both critical tools always run, even if the model is unavailable. The final answer is a verified template, not unconstrained generated text. The default path requires no external AI service. The deployed evaluation instance uses Gemini through the OpenAI-compatible endpoint; valid model tool selection was verified live in all three supported languages. Provider failures fall back to the same authorized tools and grounded templates. Configure any provider credentials privately; never place a real key in .env.example.
 
-GET /api/riders/{rid}/route returns the rider's current delivery stops and distance_km. For two orders the planner evaluates all valid pickup/drop sequences. Surge expands the search when unreserved demand exceeds available online slots. Rate limiting groups signed requests by actor and other traffic by IP. Run the tests on an isolated database.
+GET /api/riders/{rid}/route returns the rider's current delivery stops and distance_km. For two orders the planner evaluates all valid pickup/drop sequences. Surge expands the search when at least two waiting orders in a pickup cell exceed nearby available rider capacity. Rate limiting groups signed requests by actor and other traffic by IP. Run the tests on an isolated database.
 
 ### Multilingual support demonstration
 
@@ -186,3 +191,7 @@ Both scripts create synthetic test data. Do not run against real users or paymen
 - To rehearse recovery offline, run `python scripts/backup.py restored.db --source backup.db` with a new destination and start an isolated instance on that copy. Never overwrite a running database. A larger accelerated stress run uses `python scripts/stress_local.py --orders 1000 --riders 300`. This does not establish 24-hour capacity.
 
 AI usage log update: ChatGPT assisted with the retry logic, OpenAPI, ETA, local surge calculation, retention, monitoring, backup, deployment and regression tests. Review the assumptions in ARCHITECTURE.md before the walkthrough.
+
+### Credential hygiene
+
+The repository includes placeholders only in .env.example. Keep actual JWT, provider and webhook values in private deployment configuration. Run `python scripts/check_secrets.py HEAD` in a full Git clone to check reachable history, including filenames, known credential patterns and literal secret assignments. GitHub Actions runs this check with complete history. Findings report paths and rule names without printing credential values. See [SECURITY.md](SECURITY.md) for the scope of the check and the synthetic evaluation boundary.

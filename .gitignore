@@ -5,3 +5,16 @@ __pycache__/
 .venv/
 .pytest_cache/
 *.pyc
+
+# Private environment variants and local key/database files
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+*.p12
+*.pfx
+*.sqlite
+*.sqlite3
+credentials.json
+service-account.json
