@@ -1,4 +1,6 @@
 import math, threading, logging
+from collections import Counter
+from .operations import zone
 from .db import tx
 from .domain import *
 log=logging.getLogger(__name__)
@@ -45,8 +47,8 @@ def tick():
         t=now()
         due=c.execute("SELECT order_id FROM jobs WHERE due<=? ORDER BY due LIMIT 24",(t,)).fetchall()
         if not due: return
-        demand=c.execute("""SELECT count(*) FROM jobs j WHERE NOT EXISTS
-            (SELECT 1 FROM offers f WHERE f.order_id=j.order_id AND f.state='PENDING' AND f.expires>?)""",(t,)).fetchone()[0]
+        demand=Counter(zone(*row) for row in c.execute("""SELECT o.pickup_lat,o.pickup_lng FROM jobs j JOIN orders o ON o.id=j.order_id WHERE NOT EXISTS
+            (SELECT 1 FROM offers f WHERE f.order_id=j.order_id AND f.state='PENDING' AND f.expires>?)""",(t,)))
         online=c.execute("""WITH current_load AS (
             SELECT rider_id,COUNT(*) n FROM orders
             WHERE rider_id IS NOT NULL AND status IN ('READY','PICKED_UP') GROUP BY rider_id
@@ -54,14 +56,14 @@ def tick():
             SELECT rider_id,COUNT(*) n FROM offers
             WHERE state='PENDING' AND expires>? GROUP BY rider_id
         )
-        SELECT l.rider_id,MAX(0,a.capacity-COALESCE(cl.n,0)-COALESCE(r.n,0)) free
+        SELECT l.rider_id,l.lat,l.lng,MAX(0,a.capacity-COALESCE(cl.n,0)-COALESCE(r.n,0)) free
         FROM locations l JOIN actors a ON a.id=l.rider_id
         LEFT JOIN current_load cl ON cl.rider_id=l.rider_id
         LEFT JOIN reserved r ON r.rider_id=l.rider_id
-        WHERE l.seen>?""",(t,t-config.OFFLINE_TTL))
+        WHERE l.seen>?""",(t,t-config.OFFLINE_TTL)).fetchall()
         slots={r["rider_id"]:r["free"] for r in online}
         supply=sum(slots.values())
-        radius=max(config.RADIUS,config.SURGE_RADIUS) if demand>supply else config.RADIUS
+        radii={}
         for job in due:
             oid=job[0]
             o=order(c,oid)
@@ -75,6 +77,19 @@ def tick():
             if pending:
                 c.execute("UPDATE offers SET state='EXPIRED' WHERE id=?",(pending["id"],))
                 emit(c,oid,"offer_expired")
+            point=(o["pickup_lat"],o["pickup_lng"])
+            if point not in radii:
+                # Freeze supply per tick. Distant riders cannot suppress a local surge.
+                wide=max(config.RADIUS,config.SURGE_RADIUS)
+                waiting=demand[zone(*point)]
+                radius=config.RADIUS
+                if waiting>=2:
+                    nearby=sum(r["free"] for r in online if r["free"] and
+                               km(*point,r["lat"],r["lng"])<=wide)
+                    if waiting>nearby:
+                        radius=wide
+                radii[point]=radius
+            radius=radii[point]
             riders=candidates(c,o,t,radius,slots) if supply else []
             if not riders:
                 enqueue(c,oid,t+2)
