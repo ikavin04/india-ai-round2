@@ -1,5 +1,7 @@
+import atexit
 import sqlite3
-from contextlib import contextmanager
+import threading
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from . import config
 
@@ -56,12 +58,18 @@ CREATE INDEX IF NOT EXISTS order_events ON events(order_id,seq);
 """
 
 def connect():
-    c = sqlite3.connect(config.DB, timeout=15, isolation_level=None)
-    c.row_factory = sqlite3.Row
-    c.execute("PRAGMA foreign_keys=ON")
-    c.execute("PRAGMA busy_timeout=15000")
-    c.execute("PRAGMA synchronous=" + config.DB_SYNC)
-    return c
+    # Connections are leased to exactly one transaction at a time. Allow
+    # reuse/closure by another thread after the lease has been returned.
+    c = sqlite3.connect(config.DB, timeout=15, isolation_level=None, check_same_thread=False)
+    try:
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA foreign_keys=ON")
+        c.execute("PRAGMA busy_timeout=15000")
+        c.execute("PRAGMA synchronous=" + config.DB_SYNC)
+        return c
+    except BaseException:
+        c.close()
+        raise
 
 def init():
     Path(config.DB).parent.mkdir(parents=True, exist_ok=True)
@@ -81,27 +89,68 @@ def init():
     finally:
         c.close()
 
-import threading
-from contextlib import nullcontext
 
-_local = threading.local()
+# Bounded idle LIFO pool: retains hot page/statement caches without binding
+# connections to threads whose lifetime is controlled by AnyIO or asyncio.
 _writer = threading.Lock()
+_pool_lock = threading.Lock()
+_idle = []
+_generation = 0
+_MAX_IDLE = 64
+
+
+def close_idle():
+    """Close returned handles. In-flight leases close on return, not mid-use."""
+    global _generation
+    with _pool_lock:
+        _generation += 1
+        connections = [conn for _, conn in _idle]
+        _idle.clear()
+    for conn in connections:
+        conn.close()
+
+
+atexit.register(close_idle)
+
+
+def _acquire():
+    key = (config.DB, config.DB_SYNC)
+    stale = []
+    with _pool_lock:
+        generation = _generation
+        # When configuration changes, discard old database handles.
+        for i in range(len(_idle)-1, -1, -1):
+            if _idle[i][0] != key:
+                stale.append(_idle.pop(i)[1])
+        conn = _idle.pop()[1] if _idle else None
+    for old in stale:
+        old.close()
+    return key, generation, conn if conn is not None else connect()
+
+
+def _release(key, generation, conn, reusable):
+    with _pool_lock:
+        if reusable and generation == _generation and len(_idle) < _MAX_IDLE:
+            _idle.append((key, conn))
+            return
+    conn.close()
+
 
 @contextmanager
 def tx(write=False):
-    # Reuse SQLite's page and statement caches without sharing handles across threads.
-    if getattr(_local,"path",None) != config.DB:
-        if hasattr(_local,"db"):
-            _local.db.close()
-        _local.db = connect()
-        _local.path = config.DB
-    c = _local.db
     # SQLite still arbitrates cross-process writes via BEGIN IMMEDIATE.
+    # Waiting writers do not consume connections until they own the lock.
     with _writer if write else nullcontext():
+        key, generation, c = _acquire()
+        reusable = False
         try:
             c.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield c
             c.commit()
+            reusable = True
         except BaseException:
             c.rollback()
+            reusable = True
             raise
+        finally:
+            _release(key, generation, c, reusable)

@@ -7,8 +7,13 @@ TMP=tempfile.TemporaryDirectory()
 os.environ["DB_PATH"]=TMP.name+"/test.db"
 from fastapi.testclient import TestClient
 from app.main import app
-from app.db import tx
+from app.db import tx, close_idle
 from app import dispatch
+
+def tearDownModule():
+    # Close returned SQLite connections before Windows removes the directory.
+    close_idle()
+    TMP.cleanup()
 
 def hdr(a): return {"Authorization":"Bearer "+a["token"]}
 class TestAPI(unittest.TestCase):
@@ -46,6 +51,33 @@ class TestAPI(unittest.TestCase):
         return self.client.get(f"/api/riders/{r['id']}/offers",headers=hdr(r)).json()["offers"]
     def accept(self,r,f):
         return self.client.post(f"/api/riders/{r['id']}/offers/{f['offer_id']}/accept",headers=hdr(r))
+    def test_connection_pool_exclusive_lease_and_shutdown(self):
+        import sqlite3
+        import threading
+        both=threading.Barrier(3)
+        release=threading.Event()
+        handles=[]
+        def use():
+            with tx() as c:
+                handles.append(c)
+                both.wait(timeout=5)
+                if not release.wait(timeout=5):
+                    raise TimeoutError("test lease not released")
+                return c.execute("SELECT 1").fetchone()[0]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures=[pool.submit(use) for _ in range(2)]
+            try:
+                both.wait(timeout=5)
+                self.assertIsNot(handles[0],handles[1])
+                close_idle()
+            finally:
+                release.set()
+            self.assertEqual([f.result(timeout=5) for f in futures],[1,1])
+        # Shutdown never closes an active lease, but it must close on return.
+        for conn in handles:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+
     def test_eval_disabled_and_actor_token_cannot_bypass_ip_limit(self):
         from unittest.mock import patch
         from app import config

@@ -28,6 +28,7 @@ async def lifespan(app):
         await app.state.writes.close()
         stop.set()
         worker.join(timeout=5)
+        db.close_idle()
 
 app=FastAPI(title="Tomato Live",version="1.0.0",description="Order dispatch, payment verification and live delivery tracking.",lifespan=lifespan)
 bearer=HTTPBearer(auto_error=False)
