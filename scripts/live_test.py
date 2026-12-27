@@ -65,8 +65,9 @@ def run(c):
     check("Signed payment accepted", pay(digest,200)["received"])
     check("Replay rejected", "error" in pay(digest,409))
     status("ACCEPTED",restaurant)
-    status("READY",restaurant)
     rp = "/api/riders/"+rider["id"]
+    call(rp+"/location",rider,dict(lat=lat,lng=lng))
+    status("READY",restaurant)
     deadline = time.monotonic()+10
     while time.monotonic()<deadline:
         offers = call(rp+"/offers", rider, method="GET")["offers"]
@@ -79,11 +80,12 @@ def run(c):
     accepted = call(rp+"/offers/"+offer["offer_id"]+"/accept",rider)
     check("Async dispatch and acceptance", accepted["rider_id"]==rider["id"])
     status("PICKED_UP",rider)
+    call(rp+"/location",rider,dict(lat=lat,lng=lng))
     with c.stream("GET",path+"/track",headers={"Authorization":"Bearer "+customer["token"]}) as stream:
         stream.raise_for_status()
         events = (json.loads(line[6:]) for line in stream.iter_lines() if line.startswith("data: "))
         first = next(events)
-        check("SSE snapshot", first["status"]=="PICKED_UP")
+        check("SSE snapshot", first["status"]=="PICKED_UP" and first["eta_seconds"] is not None)
         for i in range(1,4):
             time.sleep(1)
             call(rp+"/location",rider,dict(lat=lat+.002*i,lng=lng))

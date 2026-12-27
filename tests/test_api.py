@@ -388,8 +388,8 @@ class BonusTests(unittest.TestCase):
     def test_surge(self):
         r=self.riders[0]
         self.client.post(f"/api/riders/{r['id']}/location",headers=hdr(r),json={"lat":11.055,"lng":77})
-        with tx(True) as c:
-            c.execute("UPDATE locations SET seen=0 WHERE rider_id!=?",(r["id"],))
+        far=self.riders[1]
+        self.client.post(f"/api/riders/{far['id']}/location",headers=hdr(far),json={"lat":12,"lng":77})
         self.ready("a")
         dispatch.tick()
         self.assertFalse(self.get_offers(r))

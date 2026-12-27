@@ -34,3 +34,11 @@ Configurable HTTP live smoke-test regression on an isolated Linux server: 18/18 
 Participant-reported Windows security suite: all 25 tests passed in 4.692 s, but Python 3.13 reported unclosed SQLite handles and a WinError 32 during temporary database cleanup. This exposed a connection lifecycle problem, not a failed API assertion.
 
 Connection-pool remediation (Linux): 26 integration tests passed with ResourceWarning promoted to an error, including exclusive lease and deferred shutdown closure checks. The standard benchmark remained successful: 300/300 delivered and verified in 8.65 s, zero errors, no skipped GPS slots or gaps over six seconds. Recovery regression passed all 15 checks in 4.65 s. The pool was also exercised directly under Python 3.13 with concurrent transactions and explicit handle closure. Windows retest is still required.
+
+## Reliability release — isolated Linux rerun
+
+- 30 Python tests passed. Node's mocked stream test passed resume, backoff, manual stop and 401 handling. No new AWS release is implied by these results.
+- 15/15 process recovery checks passed in 5.00 seconds including replay after restart.
+- 300 orders / 100 riders, 300 verified and uniquely assigned in 8.60 seconds, zero simulator errors. GPS gap p95 5.033 seconds.
+- 1,000 orders / 300 riders, 1,000 verified and uniquely assigned in 39.25 seconds, zero simulator errors. GPS gap p95 5.278 seconds.
+- Run `python scripts/stress_local.py --history 50000` to preload 50,000 synthetic terminal order rows before timing. 300 additional orders / 100 riders completed in 8.67 seconds with zero simulator errors. This measures the impact of historical order rows only. It does not simulate a full day of payments, events, GPS activity or traffic.

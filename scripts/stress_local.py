@@ -12,7 +12,27 @@ from pathlib import Path
 
 root=Path(__file__).resolve().parents[1]
 
+def seed_history(folder,count):
+    """Preload terminal rows only, to measure queries against an occupied database."""
+    sys.path.insert(0,str(root))
+    from app import db
+    db.init()
+    with db.tx(True) as c:
+        c.executemany("INSERT INTO actors(id,role) VALUES(?,?)",
+                      [("old-customer","customer"),("old-restaurant","restaurant")])
+        t=time.time()-86400
+        c.executemany("""INSERT INTO orders(id,customer_id,restaurant_id,status,total,paid,
+            pickup_lat,pickup_lng,drop_lat,drop_lng,created,updated,items,idem_key,request_hash)
+            VALUES(?,'old-customer','old-restaurant','DELIVERED',100,1,
+                   11,77,11.01,77.01,?,?,'[]',?,'seed')""",
+            ((f"old-{i}",t-i,t-i,str(i)) for i in range(count)))
+    db.close_idle()
+    print(f"Preloaded {count} synthetic historical order rows",flush=True)
+
 def serve(folder):
+    history=int(os.environ.get("TOMATO_STRESS_HISTORY","0"))
+    if history:
+        seed_history(folder,history)
     import socket
     import uvicorn
     sys.path.insert(0,str(root))
@@ -45,12 +65,14 @@ def main():
     p.add_argument("--riders",type=int,default=100)
     p.add_argument("--timeout",type=int,default=120)
     p.add_argument("--poll-interval",type=float,default=1.5)
+    p.add_argument("--history",type=int,default=0,help="Preload historical order rows before timing")
     a=p.parse_args()
+    if not 0<=a.history<=100000: p.error("history must be 0 to 100000")
     if min(a.orders,a.riders,a.timeout,a.poll_interval)<=0 or a.riders>500:
         p.error("Workload parameters must be positive and riders must not exceed 500")
     import httpx
     folder=Path(tempfile.mkdtemp(prefix="tomato-stress-"))
-    env=dict(os.environ,DB_PATH=str(folder/"stress.db"),ENABLE_EVAL="true",
+    env=dict(os.environ,TOMATO_STRESS_HISTORY=str(a.history),DB_PATH=str(folder/"stress.db"),ENABLE_EVAL="true",
              WEBHOOK_SECRET=secrets.token_hex(32),JWT_SECRET=secrets.token_hex(32))
     print("HTTP transport="+a.transport,flush=True)
     print("SQLite WAL synchronous="+env.get("DB_SYNCHRONOUS","NORMAL").upper(),flush=True)
