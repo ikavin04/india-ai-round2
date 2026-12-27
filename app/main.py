@@ -19,7 +19,9 @@ async def lifespan(app):
         raise RuntimeError("Set JWT_SECRET (at least 24 characters) and WEBHOOK_SECRET")
     db.init()
     stop=threading.Event()
-    worker=threading.Thread(target=dispatch.run,args=(stop,),daemon=True,name="dispatch")
+    app.state.monitor=dispatch.Monitor()
+    worker=threading.Thread(target=dispatch.run,args=(stop,app.state.monitor),daemon=True,name="dispatch")
+    app.state.worker=worker
     worker.start()
     app.state.writes=WriteBatcher()
     try:
@@ -155,10 +157,15 @@ def actor_json(id,role,capacity):
     return result
 
 @app.get("/health")
-def health():
+def health(request:Request):
     with tx() as c:
         c.execute("SELECT 1")
-        return {"status":"ok","queue_depth":c.execute("SELECT count(*) FROM jobs").fetchone()[0]}
+        depth,due=c.execute("SELECT count(*),min(due) FROM jobs").fetchone()
+    monitor=request.app.state.monitor.report(request.app.state.worker.is_alive())
+    result={"status":"ok" if monitor["healthy"] else "degraded","queue_depth":depth,
+            "oldest_overdue_seconds":round(max(0,now()-due),2) if due else 0,
+            "dispatch_worker":monitor}
+    return JSONResponse(result,status_code=200 if monitor["healthy"] else 503)
 
 @app.post("/api/auth/register",status_code=201)
 def register(body:Register):

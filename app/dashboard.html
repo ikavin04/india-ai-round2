@@ -5,7 +5,7 @@
 <button id="inspect">Refresh operations</button>
 <p id="summary" role="status"></p><div id="signals"></div></section></main><script>
 const $=id=>document.getElementById(id);let connection;
-async function health(){try{const r=await fetch('/health'),d=await r.json();$('health').textContent=d.status==='ok'?'Healthy':'Unavailable';$('queue').textContent=d.queue_depth??'—'}catch{$('health').textContent='Unavailable'}}
+async function health(){try{const r=await fetch('/health'),d=await r.json();$('health').textContent=d.status==='ok'?'Healthy':d.status==='degraded'?'Dispatch degraded':'Unavailable';$('queue').textContent=d.queue_depth??'—'}catch{$('health').textContent='Unavailable'}}
 health();setInterval(health,3000);
 function inputs(){return {id:$('oid').value.trim(),token:$('token').value.trim().replace(/^Bearer /i,'')}}
 function render(d){$('orderStatus').textContent=d.status;$('eta').textContent='Estimated arrival: '+(d.eta_seconds===null?'Unavailable':Math.ceil(d.eta_seconds/60)+' min');$('coords').textContent=d.rider_location?'Rider: '+d.rider_location.lat.toFixed(5)+', '+d.rider_location.lng.toFixed(5)+(d.rider_location.online?' · Online':' · Offline'):'No rider location yet';$('details').textContent=JSON.stringify(d,null,2)}

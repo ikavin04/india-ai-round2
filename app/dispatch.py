@@ -87,7 +87,19 @@ def tick():
             enqueue(c,oid,t_offer+config.OFFER_TTL)
             emit(c,oid,"offer_created")
 
-def run(stop:threading.Event):
+class Monitor:
+    def __init__(self):
+        self.last_success=None
+        self.failures=0
+
+    def report(self,alive):
+        age=None if self.last_success is None else time.monotonic()-self.last_success
+        ok=alive and age is not None and age<10
+        return {"healthy":ok,"alive":alive,"heartbeat_seconds_ago":round(age,3) if age is not None else None,
+                "consecutive_errors":self.failures}
+
+def run(stop:threading.Event,monitor=None):
+    monitor=monitor or Monitor()
     from .operations import recover, prune_events
     next_cleanup=0
     next_check=0
@@ -102,6 +114,9 @@ def run(stop:threading.Event):
                 with tx(True) as c:
                     deleted=prune_events(c,now())
                 next_cleanup=now()+(1 if deleted==1000 else 30)
+            monitor.last_success=time.monotonic()
+            monitor.failures=0
         except Exception:
+            monitor.failures+=1
             log.exception("Dispatch tick failed; durable job will retry")
         stop.wait(.1)
