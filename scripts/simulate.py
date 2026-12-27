@@ -11,7 +11,7 @@ import sys
 import time
 import uuid
 
-import httpx
+from http_transport import Transport
 
 
 def headers(actor):
@@ -43,7 +43,7 @@ class Metrics:
         return out
 
 
-async def simulate(base, n_orders, n_riders, timeout, diagnostics=None, poll_interval=1.5):
+async def simulate(base, n_orders, n_riders, timeout, diagnostics=None, poll_interval=1.5, transport="aiohttp"):
     secret = os.environ["WEBHOOK_SECRET"]
     start = time.monotonic()
     random.seed(42)
@@ -54,8 +54,25 @@ async def simulate(base, n_orders, n_riders, timeout, diagnostics=None, poll_int
     errors, first_offer = [], []
     metrics = Metrics()
     # Separate budgets keep empty-offer reads from blocking useful work.
-    gates = {name: asyncio.Semaphore(size) for name, size in
-             (("order", 12), ("delivery", 12), ("gps", 8), ("poll", 8), ("verify", 12))}
+    budgets = {"order":16,"delivery":20,"gps":24,"poll":24,"verify":20}
+    gates = {name: asyncio.Semaphore(size) for name,size in budgets.items()}
+    gps_last = {}
+    gps_counts = collections.Counter()
+    gps_gaps = []
+    skipped = collections.Counter()
+
+    def heartbeat_report():
+        gaps=sorted(gps_gaps)
+        return {
+            "riders_with_updates":len(gps_counts),
+            "updates":sum(gps_counts.values()),
+            "min_updates_per_rider":min(gps_counts.values(),default=0) if len(gps_counts)==n_riders else 0,
+            "gap_samples":len(gaps),
+            "gap_p95_seconds":round(gaps[int((len(gaps)-1)*.95)],3) if gaps else None,
+            "max_gap_seconds":round(max(gaps),3) if gaps else None,
+            "gaps_over_6_seconds":sum(gap>6 for gap in gaps),
+            "skipped_slots":sum(skipped.values())
+        }
     groups = collections.defaultdict(int)
     def progress():
         return dict(created=len(orders), ready_requests=len(ready_times),
@@ -64,28 +81,24 @@ async def simulate(base, n_orders, n_riders, timeout, diagnostics=None, poll_int
                     seconds=round(time.monotonic()-start, 1))
 
     if diagnostics is not None:
-        diagnostics.update(snapshot=progress, errors=errors, timings=metrics.summary)
+        diagnostics.update(snapshot=progress, errors=errors, timings=metrics.summary, gps=heartbeat_report)
 
     async def monitor():
         while True:
             await asyncio.sleep(10)
             print(json.dumps(progress()), file=sys.stderr, flush=True)
 
-    async with httpx.AsyncClient(base_url=base, timeout=20, trust_env=False,
-        limits=httpx.Limits(max_connections=44,max_keepalive_connections=44,keepalive_expiry=4)) as client:
+    async with Transport(base,budgets,transport) as client:
 
         async def request(group, method, path, **kwargs):
             queued_at = time.monotonic()
             async with gates[group]:
                 sent_at = time.monotonic()
-                r = await client.request(method, path, **kwargs)
+                response,server = await client.request(group,method,path,**kwargs)
                 took = time.monotonic()-sent_at
-            server = r.headers.get("X-Process-Time-Ms")
             metrics.record(group, sent_at-queued_at, took, float(server) if server else None)
             groups[group] += 1
-            if r.status_code >= 400:
-                raise RuntimeError(f"{method} {path}: {r.status_code} {r.text[:200]}")
-            return r.json()
+            return response
 
         watcher = asyncio.create_task(monitor())
         tasks = []
@@ -115,7 +128,7 @@ async def simulate(base, n_orders, n_riders, timeout, diagnostics=None, poll_int
                     headers=headers(restaurant),json={"status":"READY"})
 
             async def producer(index):
-                for i in range(index,n_orders,12):
+                for i in range(index,n_orders,budgets["order"]):
                     await make(i)
 
             async def moving_rider(r,i):
@@ -126,11 +139,17 @@ async def simulate(base, n_orders, n_riders, timeout, diagnostics=None, poll_int
                 while len(complete)<n_orders:
                     lat=11.0168+0.003*random.uniform(-1,1)
                     lng=76.9558+0.003*random.uniform(-1,1)
-                    await request("gps","POST",f"/api/riders/{r['id']}/location",
+                    result=await request("gps","POST",f"/api/riders/{r['id']}/location",
                         headers=headers(r),json={"lat":lat,"lng":lng})
+                    stamp=result["timestamp"]
+                    if r["id"] in gps_last:
+                        gps_gaps.append(stamp-gps_last[r["id"]])
+                    gps_last[r["id"]]=stamp
+                    gps_counts[r["id"]]+=1
                     next_ping+=5
-                    if next_ping<time.monotonic():
-                        next_ping=time.monotonic()+5
+                    while next_ping<=time.monotonic():
+                        next_ping+=5
+                        skipped[r["id"]]+=1
                     await asyncio.sleep(max(0,next_ping-time.monotonic()))
 
             async def rider_loop(r,i):
@@ -169,7 +188,7 @@ async def simulate(base, n_orders, n_riders, timeout, diagnostics=None, poll_int
 
             gps_tasks=[asyncio.create_task(moving_rider(r,i)) for i,r in enumerate(riders)]
             rider_tasks=[asyncio.create_task(rider_loop(r,i)) for i,r in enumerate(riders)]
-            order_tasks=[asyncio.create_task(producer(i)) for i in range(min(12,n_orders))]
+            order_tasks=[asyncio.create_task(producer(i)) for i in range(min(budgets["order"],n_orders))]
             tasks=gps_tasks+rider_tasks+order_tasks
             # Surface producer/heartbeat errors promptly rather than masking
             # failed requests as a timeout.
@@ -196,7 +215,8 @@ async def simulate(base, n_orders, n_riders, timeout, diagnostics=None, poll_int
                     "elapsed_seconds":round(time.monotonic()-start,2),
                     "mean_ready_to_accept_seconds":round(sum(first_offer)/max(1,len(first_offer)),3),
                     "gps_updates":groups["gps"],"offer_polls":groups["poll"],
-                    "errors":errors[:30],"error_count":len(errors),"timings":metrics.summary()}
+                    "errors":errors[:30],"error_count":len(errors),"transport":transport,
+                    "gps_cadence":heartbeat_report(),"timings":metrics.summary()}
             print(json.dumps(report,indent=2))
             return len(complete)==n_orders and len(assigned)==n_orders and not errors
         finally:
@@ -211,12 +231,13 @@ async def main(args):
     diagnostics={}
     try:
         return await asyncio.wait_for(simulate(args.base,args.orders,args.riders,args.timeout,
-                                     diagnostics,args.poll_interval),timeout=args.timeout)
+                                     diagnostics,args.poll_interval,args.transport),timeout=args.timeout)
     except Exception as exc:
         print(json.dumps({"success":False,"error":"Benchmark deadline exceeded" if isinstance(exc,TimeoutError)
             else f"{type(exc).__name__}: {exc}","timeout":args.timeout,
             "progress":diagnostics.get("snapshot",lambda:{})(),
             "first_errors":diagnostics.get("errors",[])[:3],
+            "gps_cadence":diagnostics.get("gps",lambda:{})(),
             "timings":diagnostics.get("timings",lambda:{})()},indent=2))
         return False
 
@@ -228,6 +249,7 @@ if __name__=="__main__":
     p.add_argument("--riders",type=int,default=100)
     p.add_argument("--timeout",type=int,default=120)
     p.add_argument("--poll-interval",type=float,default=1.5)
+    p.add_argument("--transport",choices=["aiohttp","httpx"],default="aiohttp")
     args=p.parse_args()
     if min(args.orders,args.riders,args.timeout,args.poll_interval)<=0:
         p.error("All workload parameters must be positive")

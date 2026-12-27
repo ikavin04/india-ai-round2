@@ -1,4 +1,5 @@
 """Isolated HTTP load test. Signal the actual server to exit before deleting SQLite."""
+import argparse
 import os
 import secrets
 import shutil
@@ -38,10 +39,14 @@ def cleanup(folder):
     print("Cleanup deferred. A process still holds",folder,file=sys.stderr)
 
 def main():
+    p=argparse.ArgumentParser()
+    p.add_argument("--transport",choices=["aiohttp","httpx"],default="aiohttp")
+    a=p.parse_args()
     import httpx
     folder=Path(tempfile.mkdtemp(prefix="tomato-stress-"))
     env=dict(os.environ,DB_PATH=str(folder/"stress.db"),ENABLE_EVAL="true",
              WEBHOOK_SECRET=secrets.token_hex(32),JWT_SECRET=secrets.token_hex(32))
+    print("HTTP transport="+a.transport,flush=True)
     print("SQLite WAL synchronous="+env.get("DB_SYNCHRONOUS","NORMAL").upper(),flush=True)
     server=subprocess.Popen([sys.executable,__file__,"serve",str(folder)],cwd=root,env=env)
     try:
@@ -60,7 +65,7 @@ def main():
             else:
                 raise RuntimeError("Test server did not start")
         return subprocess.call([sys.executable,"scripts/simulate.py","--base",base,
-            "--orders","300","--riders","100","--timeout","120"],cwd=root,env=env)
+            "--orders","300","--riders","100","--timeout","120","--transport",a.transport],cwd=root,env=env)
     finally:
         (folder/"stop").touch()
         try:
