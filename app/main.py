@@ -430,3 +430,6 @@ def release_delivery(oid:str,a=Depends(current)):
         if not operations.release(c,o,now(),"RELEASED"):
             fail(409,"CUSTODY_LOCK","Only assigned orders before pickup can be released")
         return snapshot(c,order(c,oid))
+
+from .api_docs import document
+document(app)

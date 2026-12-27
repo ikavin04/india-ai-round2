@@ -42,3 +42,12 @@ class Register(Login):
     role:str
     capacity:int=Field(default=2,ge=1,le=20)
     location:Point|None=None
+
+class PaymentData(BaseModel):
+    order_id: str = Field(min_length=1,max_length=100)
+    amount: float = Field(gt=0)
+
+class PaymentEvent(BaseModel):
+    id: str = Field(min_length=1,max_length=200)
+    type: Literal["payment.succeeded"]
+    data: PaymentData
