@@ -54,7 +54,10 @@ async def simulate(base, n_orders, n_riders, timeout, diagnostics=None, poll_int
     errors, first_offer = [], []
     metrics = Metrics()
     # Separate budgets keep empty-offer reads from blocking useful work.
-    budgets = {"order":16,"delivery":20,"gps":24,"poll":24,"verify":20}
+    # Scale GPS concurrency with rider count: 24 connections were enough
+    # for 100 riders, but not 300 riders at the measured Windows latency.
+    budgets = {"order":16,"delivery":20,"gps":min(96,max(24,(n_riders+3)//4)),
+               "poll":min(64,max(24,(n_riders+7)//8)),"verify":20}
     gates = {name: asyncio.Semaphore(size) for name,size in budgets.items()}
     gps_last = {}
     gps_counts = collections.Counter()
@@ -213,6 +216,8 @@ async def simulate(base, n_orders, n_riders, timeout, diagnostics=None, poll_int
                 for oid,c in orders.items()))
             if len(results)!=n_orders or any(o["status"]!="DELIVERED" for o in results):
                 errors.append("Incomplete orders")
+            if any(assigned.get(o["id"])!=o["rider_id"] for o in results):
+                errors.append("Persisted assignment mismatch")
             if time.monotonic()-start>timeout:
                 errors.append("Benchmark deadline exceeded")
             report={"delivery_seconds":round(completed_in,2),"orders":n_orders,"riders":n_riders,

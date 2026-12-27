@@ -151,3 +151,9 @@ API request middleware now validates a bearer JWT once per request, passes verif
 ### Larger isolated stress runs
 
 The default test remains 300 orders and 100 riders with a 120-second deadline. For a larger benchmark, run `python scripts/stress_local.py --orders 1000 --riders 300 --timeout 120`. These options are forwarded to the simulator; each run creates and cleans up a temporary database. The evaluation actor endpoint accepts at most 500 riders per request. Use `--poll-interval` to vary offer polling without changing the server's offer expiry. This test uses accelerated deliveries and the same standard HTTP endpoints as the smaller workload.
+
+### Batched database writes under concurrent load
+
+The order creation, status, location, offer acceptance and payment endpoints now submit their validated write callbacks to a bounded, asynchronous writer queue. An 8 ms collection window groups up to 64 independent HTTP mutations into one SQLite transaction (queue limit 1,024). SQLite savepoints isolate rejected requests; a successful HTTP response is sent only after the outer commit completes. The dispatch worker uses the same write lock and retains its separate durable jobs table. Queue saturation returns a consistent 503 error rather than silently dropping pings or payments. Unacknowledged requests interrupted by a crash may need retrying; creation and payment deduplication still apply.
+
+The simulator scales the GPS and offer-poll connection limits with rider count (100 riders: 24/24; 300 riders: 75/38, bounded at 96/64). It still attempts each GPS ping independently every five seconds and uses the same 120-second limit. Final order verification checks both delivered status and the persisted rider assignment against the observed acceptance result.

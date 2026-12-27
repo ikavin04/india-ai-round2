@@ -8,6 +8,7 @@ from fastapi.security import HTTPBearer
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from . import operations, config, db, dispatch, support, model_router
 from .db import tx
+from .writes import WriteBatcher
 from .domain import *
 from .schemas import *
 from .security import *
@@ -20,9 +21,13 @@ async def lifespan(app):
     stop=threading.Event()
     worker=threading.Thread(target=dispatch.run,args=(stop,),daemon=True,name="dispatch")
     worker.start()
-    yield
-    stop.set()
-    worker.join(timeout=5)
+    app.state.writes=WriteBatcher()
+    try:
+        yield
+    finally:
+        await app.state.writes.close()
+        stop.set()
+        worker.join(timeout=5)
 
 app=FastAPI(title="Tomato Live",version="1.0.0",description="Order dispatch, payment verification and live delivery tracking.",lifespan=lifespan)
 bearer=HTTPBearer(auto_error=False)
@@ -146,11 +151,11 @@ def eval_actors(body:Actors):
     return output
 
 @app.post("/api/orders",status_code=201)
-def create_order(body:CreateOrder,a=Depends(current),key:str=Header(...,alias="Idempotency-Key")):
+async def create_order(request:Request,body:CreateOrder,a=Depends(current),key:str=Header(...,alias="Idempotency-Key")):
     require(a,"customer")
     if not key.strip() or len(key)>200: fail(422,"VALIDATION_ERROR","Invalid Idempotency-Key")
     digest=hashlib.sha256(body.model_dump_json().encode()).hexdigest()
-    with tx(True) as c:
+    def process(c):
         existing=c.execute("SELECT * FROM orders WHERE customer_id=? AND idem_key=?",(a["id"],key)).fetchone()
         if existing:
             if existing["request_hash"]!=digest: fail(409,"IDEMPOTENCY_CONFLICT","Key already used for different request")
@@ -175,6 +180,8 @@ def create_order(body:CreateOrder,a=Depends(current),key:str=Header(...,alias="I
         VALUES(?,?,?,'PLACED',?,?,?,?,?,?,?,?,?,?)""",(oid,a["id"],r["id"],total,pickup.lat,pickup.lng,drop.lat,drop.lng,t,t,json.dumps(body.items),key,digest))
         emit(c,oid,"order_created")
         return snapshot(c,order(c,oid))
+    return await request.app.state.writes.submit(process)
+
 
 @app.get("/api/orders/{oid}")
 def get_order(oid:str,a=Depends(current)):
@@ -182,9 +189,9 @@ def get_order(oid:str,a=Depends(current)):
         return snapshot(c,owned(order(c,oid),a))
 
 @app.post("/api/orders/{oid}/status")
-def change_status(oid:str,body:Status,a=Depends(current)):
+async def change_status(request:Request,oid:str,body:Status,a=Depends(current)):
     target=body.status.upper()
-    with tx(True) as c:
+    def process(c):
         o=owned(order(c,oid),a)
         roles={"ACCEPTED":("restaurant","admin"),"READY":("restaurant","admin"),"PICKED_UP":("rider","admin"),"DELIVERED":("rider","admin"),"CANCELLED":("customer","restaurant","admin")}
         if target not in roles: fail(422,"INVALID_STATUS","Unknown target status")
@@ -204,17 +211,21 @@ def change_status(oid:str,body:Status,a=Depends(current)):
             c.execute("DELETE FROM jobs WHERE order_id=?",(oid,))
         emit(c,oid,"status")
         return snapshot(c,order(c,oid))
+    return await request.app.state.writes.submit(process)
+
 
 @app.post("/api/riders/{rid}/location")
-def location(rid:str,p:Point,a=Depends(current)):
+async def location(request:Request,rid:str,p:Point,a=Depends(current)):
     require(a,"rider","admin")
     if a["role"]!="admin" and a["id"]!=rid: fail(403,"FORBIDDEN","Not your rider")
-    with tx(True) as c:
+    def process(c):
         if not c.execute("SELECT 1 FROM actors WHERE id=? AND role='rider'",(rid,)).fetchone(): fail(404,"NOT_FOUND","Rider not found")
         t=now(); operations.check_ping(c,rid,p,t); put_location(c,rid,p.lat,p.lng,t)
         for o in c.execute("SELECT id FROM orders WHERE rider_id=? AND status IN ('READY','PICKED_UP')",(rid,)).fetchall():
             emit(c,o["id"],"location")
-    return {"id":rid,"lat":p.lat,"lng":p.lng,"online":True,"timestamp":t}
+        return {"id":rid,"lat":p.lat,"lng":p.lng,"online":True,"timestamp":t}
+    return await request.app.state.writes.submit(process)
+
 
 @app.get("/api/riders/{rid}/offers")
 def offers(rid:str,a=Depends(current)):
@@ -225,10 +236,10 @@ def offers(rid:str,a=Depends(current)):
         return {"offers":[dict(r) for r in rows]}
 
 @app.post("/api/riders/{rid}/offers/{offer_id}/accept")
-def accept_offer(rid:str,offer_id:str,a=Depends(current)):
+async def accept_offer(request:Request,rid:str,offer_id:str,a=Depends(current)):
     require(a,"rider")
     if a["id"]!=rid: fail(403,"FORBIDDEN","Not your rider")
-    with tx(True) as c:
+    def process(c):
         f=c.execute("SELECT * FROM offers WHERE id=? AND rider_id=?",(offer_id,rid)).fetchone()
         if not f: fail(404,"NOT_FOUND","Offer not found")
         o=order(c,f["order_id"])
@@ -244,6 +255,8 @@ def accept_offer(rid:str,offer_id:str,a=Depends(current)):
         c.execute("DELETE FROM jobs WHERE order_id=?",(o["id"],))
         emit(c,o["id"],"rider_assigned")
         return snapshot(c,order(c,o["id"]))
+    return await request.app.state.writes.submit(process)
+
 
 @app.post("/api/payments/webhook")
 async def webhook(request:Request,signature:str=Header("",alias="X-Signature")):
@@ -261,19 +274,18 @@ async def webhook(request:Request,signature:str=Header("",alias="X-Signature")):
         if not isinstance(event_id,str) or not event_id or len(event_id)>200 or not isinstance(oid,str) or not math.isfinite(amount): raise ValueError()
     except (ValueError,KeyError,TypeError,OverflowError): fail(422,"INVALID_EVENT","Invalid webhook payload")
     if typ!="payment.succeeded": fail(422,"INVALID_EVENT","Unsupported event type")
-    def process():
-        with tx(True) as c:
-            if c.execute("SELECT 1 FROM payments WHERE id=?",(event_id,)).fetchone(): fail(409,"REPLAYED_EVENT","Event already processed")
-            o=order(c,oid)
-            if not o: fail(404,"NOT_FOUND","Order not found")
-            if abs(amount-o["total"])>0.001: fail(409,"AMOUNT_MISMATCH","Payment amount differs from order total")
-            if o["status"]=="CANCELLED": fail(409,"ORDER_CANCELLED","Order was cancelled")
-            if o["paid"]: fail(409,"ALREADY_PAID","Order already paid")
-            c.execute("INSERT INTO payments VALUES(?,?,?,?)",(event_id,oid,hashlib.sha256(raw).hexdigest(),now()))
-            c.execute("UPDATE orders SET paid=1,updated=? WHERE id=?",(now(),oid))
-            emit(c,oid,"payment")
+    def process(c):
+        if c.execute("SELECT 1 FROM payments WHERE id=?",(event_id,)).fetchone(): fail(409,"REPLAYED_EVENT","Event already processed")
+        o=order(c,oid)
+        if not o: fail(404,"NOT_FOUND","Order not found")
+        if abs(amount-o["total"])>0.001: fail(409,"AMOUNT_MISMATCH","Payment amount differs from order total")
+        if o["status"]=="CANCELLED": fail(409,"ORDER_CANCELLED","Order was cancelled")
+        if o["paid"]: fail(409,"ALREADY_PAID","Order already paid")
+        c.execute("INSERT INTO payments VALUES(?,?,?,?)",(event_id,oid,hashlib.sha256(raw).hexdigest(),now()))
+        c.execute("UPDATE orders SET paid=1,updated=? WHERE id=?",(now(),oid))
+        emit(c,oid,"payment")
         return {"received":True}
-    return await asyncio.to_thread(process)
+    return await request.app.state.writes.submit(process)
 
 @app.get("/api/orders/{oid}/track")
 async def track(oid:str,request:Request,a=Depends(current),last_id:str|None=Header(None,alias="Last-Event-ID")):

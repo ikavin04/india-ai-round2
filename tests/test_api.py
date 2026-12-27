@@ -23,7 +23,7 @@ class TestAPI(unittest.TestCase):
         from app.main import windows
         windows.clear()
         with tx(True) as c:
-            for table in ("events","jobs","payments","offers","orders","geo","locations","actors"):
+            for table in ("events","jobs","payments","offers","orders","geo","locations","actors","reviews"):
                 c.execute("DELETE FROM "+table)
         self.a=self.client.post("/api/eval/actors",json={"riders":2,"restaurants":1,"customers":2,"near":{"lat":11,"lng":77},"rider_capacity":1}).json()
         self.r=self.a["restaurants"][0]; self.u=self.a["customers"][0]; self.riders=self.a["riders"]
@@ -46,6 +46,51 @@ class TestAPI(unittest.TestCase):
         return self.client.get(f"/api/riders/{r['id']}/offers",headers=hdr(r)).json()["offers"]
     def accept(self,r,f):
         return self.client.post(f"/api/riders/{r['id']}/offers/{f['offer_id']}/accept",headers=hdr(r))
+    def test_batched_write_savepoint_isolates_failure(self):
+        from app.writes import execute_batch
+        def write(reason, fail=False):
+            def operation(c):
+                c.execute("INSERT INTO reviews VALUES(?,?,?,?)",
+                          (self.riders[0]["id"],time.time(),reason,0))
+                if fail:
+                    raise ValueError("intentional failure")
+                return reason
+            return operation
+        results=execute_batch([write("batch-first"),write("batch-failed",True),write("batch-last")])
+        self.assertEqual([ok for ok,_ in results],[True,False,True])
+        self.assertIsInstance(results[1][1],ValueError)
+        with tx() as c:
+            rows=c.execute("SELECT reason FROM reviews WHERE reason LIKE 'batch-%'").fetchall()
+            self.assertEqual({r[0] for r in rows},{"batch-first","batch-last"})
+            self.assertEqual(len(rows),2)
+
+    def test_batched_write_commit_failure_is_not_acknowledged(self):
+        import asyncio
+        from unittest.mock import patch
+        from contextlib import contextmanager
+        from app.writes import WriteBatcher
+        @contextmanager
+        def broken_commit(write=False):
+            with tx(write) as c:
+                yield c
+                raise RuntimeError("commit failed")
+        async def run():
+            batch=WriteBatcher()
+            def operation(c):
+                c.execute("INSERT INTO reviews VALUES(?,?,?,?)",
+                          (self.riders[0]["id"],time.time(),"commit-failed",0))
+                return "not committed"
+            try:
+                with patch("app.writes.tx",broken_commit):
+                    results=await asyncio.gather(batch.submit(operation),batch.submit(operation),
+                                                return_exceptions=True)
+                self.assertTrue(all(isinstance(r,RuntimeError) for r in results))
+            finally:
+                await batch.close()
+        asyncio.run(run())
+        with tx() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM reviews WHERE reason='commit-failed'").fetchone()[0],0)
+
     def test_dashboard_utf8_on_windows_default(self):
         from pathlib import Path
         from unittest.mock import patch
