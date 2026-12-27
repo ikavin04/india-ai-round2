@@ -77,7 +77,7 @@ All order responses contain id, status, total, paid, rider_id, rider_location, e
 
 Webhook body: {"id":"event-uuid","type":"payment.succeeded","data":{"order_id":"order-uuid","amount":150}}. Header X-Signature: t=UNIX,v1=HEX. Sign exact timestamp + "." + raw request body with HMAC-SHA256. A 5-minute symmetric window blocks old/future signatures; repeated event IDs are 409 with no side effect. A second payment for the same order is 409.
 
-SSE emits JSON on default message events, an event field describes snapshot/status/location/payment/etc., and event IDs are durable. Reconnect using Last-Event-ID. Tracks stale rider locations and returns unknown ETA when stale. ETA is a straight-line approximation with 22 km/h speed and 2 minutes for pickup; not a traffic routing prediction.
+SSE emits JSON on default message events, an event field describes snapshot/status/location/payment/etc., and event IDs are durable. Reconnect using Last-Event-ID. Tracks stale rider locations and returns unknown ETA when stale. The ETA follows planned stops using smoothed rider speed and straight-line leg distances.
 
 ## Run quality gates
 
@@ -175,3 +175,14 @@ python scripts/simulate.py --base https://YOUR-LIVE-SERVICE --orders 300 --rider
 ```
 
 Both scripts create synthetic test data. Do not run against real users or payments. The live smoke test accepts HTTPS remote URLs and local loopback HTTP, verifies the required lifecycle, authenticated SSE and support paths, and writes its report under the ignored .venv directory. If using the optional model, verify actual routing in the response; a verified fallback also operates without a provider.
+
+### Reliability checks and deployment
+
+- Dashboard streaming retries transient failures after 1, 2, 4, 8 and then 15 seconds, retaining the last event ID. A 40-second silence triggers reconnect. Manual disconnect and authorization errors stop retries. Test with Node 20+ using `node tests/reconnect.cjs`.
+- `EVENT_RETENTION_HOURS` defaults to 24. Pruning affects SSE events only. Missing cursors receive current state. The latest position remains available. Older GPS reviews are a separate dataset.
+- `/health` returns HTTP 503 for a dead worker or a worker without a successful tick in ten seconds. Inspect `dispatch_worker` and `oldest_overdue_seconds`. Heartbeat measures loop progress, not rider availability.
+- Surge compares waiting orders per 0.02-degree pickup cell to available slots in the expanded radius. At least two waiting jobs are required. The rider still must satisfy route and capacity checks.
+- For the existing EC2 Docker setup only, run `bash scripts/deploy_ec2.sh` after pulling main. It checks the volume, builds the image, creates a verified database copy, restarts the service and restores the prior container if readiness fails. Expect brief downtime. Keep .env outside git. Backups on the same volume do not protect against disk loss. Copy them to private off-host storage.
+- To rehearse recovery offline, run `python scripts/backup.py restored.db --source backup.db` with a new destination and start an isolated instance on that copy. Never overwrite a running database. A larger accelerated stress run uses `python scripts/stress_local.py --orders 1000 --riders 300`. This does not establish 24-hour capacity.
+
+AI usage log update: ChatGPT assisted with the retry logic, OpenAPI, ETA, local surge calculation, retention, monitoring, backup, deployment and regression tests. Review the assumptions in ARCHITECTURE.md before the walkthrough.

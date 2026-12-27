@@ -54,7 +54,7 @@ SQLite WAL allows concurrent readers and a single writer. BEGIN IMMEDIATE obtain
 
 Rider pings upsert a bounded latest-location table and R-tree entry. No raw location history is required for dispatch. 60-second freshness checks determine online status at read/assignment time; no periodic full-table offline scan. Tracking events are persisted only for active assigned orders. Query shortlist by spatial index + exact distance. For a city sized region, the bounding box is practical; at the antimeridian or polar regions use a more robust geographic index.
 
-ETA uses straight-line Haversine distance, 22 km/h assumed average and pickup overhead. No traffic feed, road network or guaranteed delivery time. Rider stale → ETA null; delivered → zero. Customer can resume SSE after disconnection with event IDs. Event history currently grows; production retention/compaction remains future work.
+ETA sums Haversine legs to the target drop. Speed starts at 22 km/h. Valid samples from 3 to under 60 seconds apart contribute 20%, with a 6 km/h floor and jumps above 65 km/h ignored. Each pickup adds 120 seconds and each intervening drop adds 45 seconds. No traffic feed, road network or guaranteed delivery time. Rider stale → ETA null; delivered → zero. Customer can resume SSE after disconnection with event IDs. An indexed sweep removes up to 1,000 expired tracking events per transaction. The default window is 24 hours. Missing replay cursors trigger a fresh snapshot.
 
 ## Payment
 
@@ -67,7 +67,7 @@ A deterministic intent-neutral tool router calls get_order_status and classify_d
 ## Bonuses and limitations
 
 - Batching: restricts a rider with active orders to nearby pickups (1.5km) and destinations (3km); nearest compatible rider selected. This is a heuristic, not road-route optimization or guaranteed minimum detour.
-- Surge: extends 5km search radius to 8km when unreserved jobs exceed free online slots; no fare surge.
+- Surge: extends 5km search radius to 8km when at least two waiting jobs in a 0.02-degree pickup cell exceed available slots within the extended radius; no fare surge.
 - Rate limit: per-actor/IP sliding window, 1800 general calls/min, 20 auth calls/min, 10 actor seed calls/min per process.
 - Single instance SQLite design avoids split-brain, but writer throughput and disk persistence bound scaling. At sustained production 50k orders/day, test peak demand and migrate to PostgreSQL row locks/constraints, Redis GEO or PostGIS, a durable shared queue and Redis rate limits. Do not deploy separate SQLite copies behind a load balancer.
 - No true road routing, traffic, refunds, server-side catalog, distributed rate limiting or LLM provider. Evaluation mode is isolated and intentionally exposes actor creation for tests.
@@ -76,7 +76,7 @@ An optional OpenAI-compatible tool-selection adapter in app/model_router.py is e
 
 ## Revised dispatch and storage
 
-Each transaction examines up to 24 due jobs. Distance ranking precedes capacity and route queries so the first feasible rider ends the search. Supply is recomputed across online riders once per nonempty tick. This still scales linearly with online supply. An accepted or pending second job must add at most 3 km to the original route. GET /api/riders/{rid}/route returns accepted stops ordered by minimum straight-line distance for two jobs with pickup before delivery. Above two orders it uses assignment order. ETA still uses individual order distances.
+Each transaction examines up to 24 due jobs. Distance ranking precedes capacity and route queries so the first feasible rider ends the search. Supply is recomputed across online riders once per nonempty tick. This still scales linearly with online supply. An accepted or pending second job must add at most 3 km to the original route. GET /api/riders/{rid}/route returns accepted stops ordered by minimum straight-line distance for two jobs with pickup before delivery. Above two orders it uses assignment order. Tracking uses the same stop ordering as the route endpoint.
 
 
 ### HTTP write micro-batching
